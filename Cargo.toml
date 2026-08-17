@@ -1,11 +1,11 @@
 [package]
-name = "minus"
+name = "matchmaker-minus"
 version = "5.7.2"
 authors = ["Arijit Dey <arijid79@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-documentation = "https://docs.rs/minus"
-repository = "https://github.com/AMythicDev/minus"
+documentation = "https://docs.rs/matchmaker-minus"
+repository = "https://github.com/Squirreljetpack/minus"
 description = "An asynchronous data feedable terminal paging library for Rust"
 keywords = ["pager", "asynchronous", "dynamic", "less", "more"]
 categories = ["asynchronous", "command-line-interface"]
