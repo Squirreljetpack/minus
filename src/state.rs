@@ -94,6 +94,10 @@ pub struct Selection {
 ///
 /// Various fields are made public so that their values can be accessed while implementing the
 /// trait.
+#[cfg(feature = "clipboard")]
+#[cfg_attr(docsrs, cfg(feature = "clipboard"))]
+pub type ClipboardHandler = Box<dyn Fn(&str) + Send + Sync + 'static>;
+
 #[derive(Clone, Debug)]
 pub(crate) struct HelpState {
     pub(crate) screen: Screen,
@@ -153,6 +157,10 @@ pub struct PagerState {
     pub(crate) prompt: String,
     /// The input classifier to be called when a input is detected
     pub(crate) input_classifier: Box<dyn input::InputClassifier + Sync + Send>,
+    /// Callback that writes selected text to the clipboard when set; without
+    /// it, `CopySelection` creates its own `arboard::Clipboard` handle.
+    #[cfg(feature = "clipboard")]
+    pub(crate) clipboard_handler: Option<ClipboardHandler>,
     /// Functions to run when the pager quits
     pub(crate) exit_callbacks: Vec<Box<dyn FnMut() + Send + Sync + 'static>>,
     /// Callbacks for hooks
@@ -216,6 +224,8 @@ impl PagerState {
             running: &minus_core::RUNMODE,
             left_mark: 0,
             input_classifier: Box::<HashedEventRegister<RandomState>>::default(),
+            #[cfg(feature = "clipboard")]
+            clipboard_handler: None,
             exit_callbacks: Vec::with_capacity(5),
             hooks: Hooks::new(),
             message: None,
