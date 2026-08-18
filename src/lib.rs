@@ -189,6 +189,7 @@
 #[cfg(feature = "dynamic_output")]
 mod dynamic_pager;
 pub mod error;
+pub mod help;
 pub mod hooks;
 pub mod input;
 #[path = "core/mod.rs"]
@@ -213,6 +214,7 @@ pub use minus_core::RunMode;
 pub use search::SearchMode;
 
 pub use error::MinusError;
+pub use help::{DEFAULT_HELP_TABLE, HELP_TEXT};
 pub use pager::Pager;
 pub use sink::OutputSink;
 pub use state::PagerState;
