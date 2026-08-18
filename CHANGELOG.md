@@ -1,6 +1,12 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
+## v5.7.201 [2026-08-18]
+### Added
+* Help display
+* Overrideable clipboard handler
+* Configurable output sink
+
 ## v5.7.2 [2026-07-15]
 ### Fixed
 * Fixed crash when prompt contains non-ASCII characters and used in non-TTY environments
