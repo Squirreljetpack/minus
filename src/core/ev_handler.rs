@@ -41,7 +41,36 @@ pub fn handle_event(
             p.screen.orig_text = text;
             p.screen.line_count = p.screen.orig_text.lines().count();
             p.reformat_display();
+            if let Some(row) = take_ready_pending(p) {
+                p.upper_mark = row;
+            }
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        }
+        Command::EndOfData => {
+            if let Some(line) = p.pending_go_to_line.take() {
+                let row = line_to_row_clamped(p, line);
+                if row != p.upper_mark {
+                    p.upper_mark = row;
+                    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+                }
+            }
+        }
+        Command::GoToLine(line) => {
+            p.pending_go_to_line = None;
+            disable_follow(p, command_queue);
+            let row = line_to_row_clamped(p, line);
+            if row != p.upper_mark {
+                p.upper_mark = row;
+                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            }
+        }
+        Command::GoToLineWhenReady(line) => {
+            disable_follow(p, command_queue);
+            p.pending_go_to_line = Some(line);
+            if let Some(row) = take_ready_pending(p) {
+                p.upper_mark = row;
+                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            }
         }
         Command::UserInput(InputEvent::Exit) => {
             if p.help_state.is_some() {
@@ -54,6 +83,7 @@ pub fn handle_event(
             is_exited.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Command::UserInput(InputEvent::UpdateUpperMark(um)) => {
+            p.pending_go_to_line = None;
             command_queue.push_back(Command::Io(IoCommand::SetUpperMark(um)));
         }
         Command::UserInput(InputEvent::UpdateLeftMark(lm)) if !p.screen.line_wrapping => {
@@ -68,6 +98,7 @@ pub fn handle_event(
             if lm.saturating_add(p.cols) > max_scrollable && lm > p.left_mark {
                 return;
             }
+            p.pending_go_to_line = None;
             p.left_mark = lm;
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
@@ -106,6 +137,7 @@ pub fn handle_event(
             if y == 0 {
                 let next_upper_mark = p.upper_mark.saturating_sub(1);
                 if next_upper_mark != p.upper_mark {
+                    p.pending_go_to_line = None;
                     p.upper_mark = next_upper_mark;
                     should_redraw = true;
                 }
@@ -113,6 +145,7 @@ pub fn handle_event(
             } else if selection_y >= writable_rows {
                 let next_upper_mark = p.upper_mark.saturating_add(1).min(max_upper_mark);
                 if next_upper_mark != p.upper_mark {
+                    p.pending_go_to_line = None;
                     p.upper_mark = next_upper_mark;
                     should_redraw = true;
                 }
@@ -175,12 +208,18 @@ pub fn handle_event(
             p.rows = r;
             p.cols = c;
             p.reformat_display();
+            if let Some(row) = take_ready_pending(p) {
+                p.upper_mark = row;
+            }
             // Readjust the text wrapping for the new number of columns
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::UpdateLineNumber(l)) => {
             p.line_numbers = l;
             p.reformat_display();
+            if let Some(row) = take_ready_pending(p) {
+                p.upper_mark = row;
+            }
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::Number(n)) => {
@@ -322,6 +361,9 @@ pub fn handle_event(
         Command::UserInput(InputEvent::HorizontalScroll(val)) => {
             p.screen.line_wrapping = val;
             p.reformat_display();
+            if let Some(row) = take_ready_pending(p) {
+                p.upper_mark = row;
+            }
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
 
@@ -334,6 +376,15 @@ pub fn handle_event(
             let prev_unterminated = p.screen.unterminated;
             let prev_fmt_lines_count = p.screen.formatted_lines_count();
             let append_style = p.append_str(text.as_str());
+
+            // A pending jump lands now: skip the incremental append draw, which
+            // would write the old viewport only to be scrolled away immediately.
+            if let Some(row) = take_ready_pending(p)
+                && row != p.upper_mark
+            {
+                command_queue.push_back(Command::Io(IoCommand::SetUpperMark(row)));
+                return;
+            }
 
             if append_style == AppendStyle::FullRedraw {
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
@@ -365,6 +416,9 @@ pub fn handle_event(
         Command::SetLineNumbers(ln) => {
             p.line_numbers = ln;
             p.reformat_display();
+            if let Some(row) = take_ready_pending(p) {
+                p.upper_mark = row;
+            }
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::SetExitStrategy(es) => {
@@ -385,6 +439,9 @@ pub fn handle_event(
         Command::LineWrapping(lw) => {
             p.screen.line_wrapping = lw;
             p.reformat_display();
+            if let Some(row) = take_ready_pending(p) {
+                p.upper_mark = row;
+            }
         }
         #[cfg(feature = "static_output")]
         Command::SetRunNoOverflow(val) => p.run_no_overflow = val,
@@ -409,6 +466,9 @@ pub fn handle_event(
                 p.cols = size.0 as usize;
                 p.rows = size.1 as usize;
                 p.reformat_display();
+                if let Some(row) = take_ready_pending(p) {
+                    p.upper_mark = row;
+                }
             }
             *p.output_sink.lock() = sink;
         }
@@ -449,6 +509,7 @@ pub fn handle_io_command(
             display::draw_full(&mut out, p)?;
         }
         IoCommand::SetUpperMark(mut um) => {
+            p.pending_go_to_line = None;
             display::draw_for_change(out, p, &mut um)?;
             let line_count = p.screen.formatted_lines_count();
             if um >= line_count.saturating_sub(p.rows.saturating_sub(1)) && line_count > p.rows {
@@ -503,6 +564,7 @@ pub fn handle_io_command(
                 return Ok(());
             };
 
+            p.pending_go_to_line = None;
             p.reformat_display();
             if let Some(&upper_mark) = p
                 .search_state
@@ -519,11 +581,50 @@ pub fn handle_io_command(
     Ok(())
 }
 
+/// Row for `line` clamped to the last complete page.
+///
+/// A line that has not been loaded yet resolves to that last page, so end of
+/// input and out-of-range jumps settle on the bottom of the document.
+fn line_to_row_clamped(p: &PagerState, line: usize) -> usize {
+    let last_page = p.last_page_upper_mark();
+    p.lines_to_row_map
+        .get(line)
+        .copied()
+        .unwrap_or(last_page)
+        .min(last_page)
+}
+
+/// Take the pending [`Command::GoToLineWhenReady`] target once a full page
+/// exists below it.
+///
+/// The target is a logical line number; display rows are resolved through
+/// [`PagerState::lines_to_row_map`], so wrapping and line-number padding do not
+/// affect the target.
+fn take_ready_pending(p: &mut PagerState) -> Option<usize> {
+    let line = p.pending_go_to_line?;
+    let row = *p.lines_to_row_map.get(line)?;
+    if row > p.last_page_upper_mark() {
+        return None;
+    }
+    p.pending_go_to_line = None;
+    Some(row)
+}
+
+/// Leave follow mode when an explicit jump supersedes it.
+fn disable_follow(p: &mut PagerState, command_queue: &mut CommandQueue) {
+    if !p.follow_output {
+        return;
+    }
+    p.follow_output = false;
+    p.format_prompt();
+    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::commands::{Command, IoCommand};
     use super::handle_event;
-    use crate::{PagerState, input::InputEvent, minus_core::CommandQueue, state::Selection};
+    use crate::{Pager, PagerState, input::InputEvent, minus_core::CommandQueue, state::Selection};
     use std::fmt::Write;
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -930,5 +1031,142 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
         assert!(ps.search_state.smart_case);
+    }
+
+    fn wrapped_lines(ps: &mut PagerState, count: usize) {
+        ps.rows = 5;
+        ps.cols = 10;
+        ps.screen.line_wrapping = true;
+        ps.screen.orig_text = (0..count).fold(String::new(), |mut text, _| {
+            text.push_str(&"x".repeat(30));
+            text.push('\n');
+            text
+        });
+        ps.reformat_display();
+    }
+
+    #[test]
+    fn go_to_line_resolves_logical_line_to_display_row() {
+        let mut ps = PagerState::new().unwrap();
+        wrapped_lines(&mut ps, 3);
+        assert_eq!(ps.lines_to_row_map.get(0), Some(&0));
+        assert_eq!(ps.lines_to_row_map.get(1), Some(&3));
+
+        let mut command_queue = CommandQueue::new_zero();
+        handle_event(
+            Command::GoToLine(1),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        assert_eq!(ps.upper_mark, 3);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    fn go_to_line_when_ready_waits_for_rows_below_the_target() {
+        let mut ps = PagerState::new().unwrap();
+        wrapped_lines(&mut ps, 2);
+        // Two wrapped lines occupy six rows; the second line starts at row 3
+        // but the last full page starts at row 2, so the target cannot head it.
+        let mut command_queue = CommandQueue::new_zero();
+        handle_event(
+            Command::GoToLineWhenReady(1),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(ps.pending_go_to_line, Some(1));
+        assert_eq!(ps.upper_mark, 0);
+        assert_eq!(command_queue.pop_front(), None);
+
+        handle_event(
+            Command::AppendData(format!("{}\n", "x".repeat(30))),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        assert_eq!(ps.pending_go_to_line, None);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::SetUpperMark(3)))
+        );
+    }
+
+    #[test]
+    fn end_of_data_settles_pending_jump_on_the_last_page() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 5;
+        ps.screen.orig_text = (0..10).fold(String::new(), |mut text, idx| {
+            let _ = writeln!(text, "line {idx}");
+            text
+        });
+        ps.reformat_display();
+        let mut command_queue = CommandQueue::new_zero();
+
+        handle_event(
+            Command::GoToLineWhenReady(9),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(ps.pending_go_to_line, Some(9));
+
+        handle_event(
+            Command::EndOfData,
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        // Rows 6..10 are the last full page; line 9 is visible at its bottom.
+        assert_eq!(ps.upper_mark, 6);
+        assert_eq!(ps.pending_go_to_line, None);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    fn manual_navigation_cancels_a_pending_jump() {
+        let mut ps = PagerState::new().unwrap();
+        ps.pending_go_to_line = Some(90);
+        let mut command_queue = CommandQueue::new_zero();
+
+        handle_event(
+            Command::UserInput(InputEvent::UpdateUpperMark(2)),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        assert_eq!(ps.pending_go_to_line, None);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::SetUpperMark(2)))
+        );
+    }
+
+    #[test]
+    fn initial_state_applies_navigation_before_the_first_draw() {
+        let pager = Pager::new();
+        pager
+            .set_text((0..20).fold(String::new(), |mut text, idx| {
+                let _ = writeln!(text, "line {idx}");
+                text
+            }))
+            .unwrap();
+        pager.go_to_line(5).unwrap();
+
+        let ps = PagerState::generate_initial_state(&pager.rx).unwrap();
+
+        assert_eq!(ps.upper_mark, 5);
+        assert_eq!(ps.pending_go_to_line, None);
     }
 }

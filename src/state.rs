@@ -184,6 +184,9 @@ pub struct PagerState {
     /// Value for follow mode.
     /// See [`follow_output`](crate::pager::Pager::follow_output) for more info on follow mode.
     pub(crate) follow_output: bool,
+    /// Logical line requested before the content could fill a page below it.
+    /// See [`go_to_line_when_ready`](crate::pager::Pager::go_to_line_when_ready).
+    pub(crate) pending_go_to_line: Option<usize>,
     pub(crate) selection_anchor: Option<Selection>,
     /// Saved state while help screen is active.
     pub(crate) help_state: Option<HelpState>,
@@ -251,6 +254,7 @@ impl PagerState {
             prefix_num: String::new(),
             lines_to_row_map: LinesRowMap::new(),
             follow_output: false,
+            pending_go_to_line: None,
             selection_anchor: None,
             help_state: None,
             output_sink,
@@ -275,7 +279,11 @@ impl PagerState {
     ///
     /// This function creates a default [`PagerState`] and fetches all events present in the receiver
     /// to create the initial state. This is done before starting the pager so that
-    /// the optimizationss can be applied.
+    /// the optimizations can be applied.
+    ///
+    /// Navigation commands mutate the state here, so the first full draw starts
+    /// at the requested line. Terminal-only commands queued during this drain
+    /// are discarded; the initial draw covers their effect.
     ///
     /// # Errors
     /// This function will return an error if it could not create the default [`PagerState`] or fails
@@ -283,14 +291,14 @@ impl PagerState {
     pub(crate) fn generate_initial_state(rx: &Receiver<Command>) -> Result<Self, MinusError> {
         let mut ps = Self::new()?;
         let mut command_queue = CommandQueue::new_zero();
-        rx.try_iter().for_each(|ev| {
+        for ev in rx.try_iter() {
             handle_event(
                 ev,
                 &mut ps,
                 &mut command_queue,
                 &Arc::new(AtomicBool::new(false)),
             );
-        });
+        }
         Ok(ps)
     }
 
@@ -316,6 +324,13 @@ impl PagerState {
 
         self.screen.unterminated = format_result.num_unterminated;
         self.format_prompt();
+    }
+
+    /// Largest upper mark that still leaves no blank rows below the content.
+    pub(crate) fn last_page_upper_mark(&self) -> usize {
+        self.screen
+            .formatted_lines_count()
+            .saturating_sub(self.rows.saturating_sub(1))
     }
 
     /// Reformat the inputted prompt to how it should be displayed

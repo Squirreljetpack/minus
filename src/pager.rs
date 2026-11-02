@@ -469,6 +469,62 @@ impl Pager {
         self.tx.send(Command::SetOutputSink(Box::new(sink)))?;
         Ok(())
     }
+
+    /// Scroll the display to the specified line number (0-indexed).
+    ///
+    /// Line numbers count logical lines, not wrapped display rows: the target
+    /// row is resolved from the current wrapping and line-number padding. A
+    /// line beyond the loaded content scrolls to the last complete page.
+    ///
+    /// An explicit jump leaves follow mode, so later appends do not scroll the
+    /// view back to the bottom.
+    ///
+    /// # Errors
+    /// This function will return [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver.
+    pub fn go_to_line(&self, line: usize) -> crate::Result {
+        self.tx.send(Command::GoToLine(line))?;
+        Ok(())
+    }
+
+    /// Scroll the display to the specified line number (0-indexed) as soon as
+    /// the content spans a full page below that line.
+    ///
+    /// [`go_to_line`](Self::go_to_line) applied to content that is still
+    /// streaming in lands on the last complete page of what has arrived so far,
+    /// which leaves the target line at the bottom of the display. This variant
+    /// waits for the lines below the target instead, so the target ends up at
+    /// the top of the display. Line numbers count logical lines; wrapping and
+    /// line-number padding are resolved automatically.
+    ///
+    /// If content feeding ends before that full page arrives, calling
+    /// [`end_data`](Self::end_data) settles the jump on the last complete page.
+    /// Manual scrolling cancels the pending jump. An explicit jump leaves follow
+    /// mode, so later appends do not override it.
+    ///
+    /// # Errors
+    /// This function will return [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver.
+    pub fn go_to_line_when_ready(&self, line: usize) -> crate::Result {
+        self.tx.send(Command::GoToLineWhenReady(line))?;
+        Ok(())
+    }
+
+    /// Signal that content feeding has ended.
+    ///
+    /// If a deferred [`go_to_line_when_ready`](Self::go_to_line_when_ready) is still pending
+    /// because the document ended before a full page existed below the target line, this
+    /// immediately scrolls to the target line (clamped to the last complete page).
+    ///
+    /// If the target was already displayed or the user has manually scrolled, this is a no-op.
+    ///
+    /// # Errors
+    /// This function will return [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver.
+    pub fn end_data(&self) -> crate::Result {
+        self.tx.send(Command::EndOfData)?;
+        Ok(())
+    }
 }
 
 impl Default for Pager {

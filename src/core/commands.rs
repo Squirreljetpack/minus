@@ -42,6 +42,11 @@ pub enum Command {
     // Data related
     AppendData(String),
     SetData(String),
+    EndOfData,
+
+    // Navigation
+    GoToLine(usize),
+    GoToLineWhenReady(usize),
 
     // Prompt related
     SendMessage(String),
@@ -96,6 +101,9 @@ impl PartialEq for Command {
             (Self::IncrementalSearchCondition(_), Self::IncrementalSearchCondition(_)) => true,
             #[cfg(feature = "search")]
             (Self::SetSmartCase(s1), Self::SetSmartCase(s2)) => s1 == s2,
+            (Self::GoToLine(l1), Self::GoToLine(l2)) => l1 == l2,
+            (Self::GoToLineWhenReady(l1), Self::GoToLineWhenReady(l2)) => l1 == l2,
+            (Self::EndOfData, Self::EndOfData) => true,
             (Self::Io(a), Self::Io(b)) => a == b,
             _ => false,
         }
@@ -107,6 +115,9 @@ impl Debug for Command {
         match self {
             Self::SetData(text) => write!(f, "SetData({text:?})"),
             Self::AppendData(text) => write!(f, "AppendData({text:?})"),
+            Self::EndOfData => write!(f, "EndOfData"),
+            Self::GoToLine(line) => write!(f, "GoToLine({line})"),
+            Self::GoToLineWhenReady(line) => write!(f, "GoToLineWhenReady({line})"),
             Self::SetPrompt(text) => write!(f, "SetPrompt({text:?})"),
             Self::SendMessage(text) => write!(f, "SendMessage({text:?})"),
             Self::SetLineNumbers(ln) => write!(f, "SetLineNumbers({ln:?})"),
