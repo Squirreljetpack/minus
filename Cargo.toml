@@ -1,6 +1,6 @@
 [package]
 name = "matchmaker-minus"
-version = "5.7.201"
+version = "5.7.202"
 authors = ["Arijit Dey <arijid79@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"

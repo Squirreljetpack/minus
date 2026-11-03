@@ -1,6 +1,17 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
+## v5.7.202 [2026-11-03]
+### Added
+* Deferred `go_to_line` and `go_to_line_when_ready` for streaming content
+* Role-tagged bindings for derived help screen and return hint
+* Client-side copy binding primitives (`add_copy_key`, `extract_selection`, `selection_anchor`)
+* Transient toasts (`send_toast`) and selection hint swap (`set_selection_hint`)
+* Configurable selection-hint styling via crossterm `ContentStyle` (`set_selection_hint_style`)
+
+### Removed
+* Internal clipboard dependency (`arboard`) in favor of host-composed clipboard handling
+
 ## v5.7.201 [2026-08-18]
 ### Added
 * Help display
