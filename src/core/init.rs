@@ -333,6 +333,16 @@ fn event_reader(
         if event::poll(std::time::Duration::from_millis(100))
             .map_err(|e| MinusError::HandleEvent(e.into()))?
         {
+            #[cfg(feature = "search")]
+            {
+                let (lock, cvar) = (&user_input_active.0, &user_input_active.1);
+                let mut active = lock.lock();
+                if !*active {
+                    cvar.wait_while(&mut active, |pending| !*pending);
+                    continue;
+                }
+            }
+
             let ev = event::read().map_err(|e| MinusError::HandleEvent(e.into()))?;
             let mut guard = ps.lock();
             // Get the events

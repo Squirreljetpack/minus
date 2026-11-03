@@ -147,6 +147,30 @@ impl Pager {
         Ok(self.tx.send(Command::SetPrompt(text))?)
     }
 
+    /// Set the prompt shown on the pager while the help screen is open
+    ///
+    /// By default, the prompt displays `"HELP"`.
+    ///
+    /// # Panics
+    /// This function panics if the given text contains newline characters.
+    ///
+    /// # Errors
+    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication)
+    /// if the data could not be sent to the receiver.
+    ///
+    /// # Example
+    /// ```
+    /// use minus::Pager;
+    ///
+    /// let pager = Pager::new();
+    /// pager.set_help_prompt("HELP -- press q to exit").expect("Failed to send data to the pager");
+    /// ```
+    pub fn set_help_prompt(&self, text: impl Into<String>) -> Result<(), MinusError> {
+        let text: String = text.into();
+        assert!(!text.contains('\n'), "Help prompt cannot contain newlines");
+        Ok(self.tx.send(Command::SetHelpPrompt(text))?)
+    }
+
     /// Send a message to be displayed the prompt area
     ///
     /// The message is sticky: it stays until the pager restores the prompt,

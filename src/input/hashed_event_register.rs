@@ -115,7 +115,10 @@ impl Hash for EventWrapper {
 /// Each item is a key value pair, where the key is a event and it's value is a callback. When a
 /// event occurs, it is matched inside and when the related match is found, it's related callback
 /// is called.
-pub struct HashedEventRegister<S>(HashMap<EventWrapper, EventCallback, S>);
+pub struct HashedEventRegister<S> {
+    events: HashMap<EventWrapper, EventCallback, S>,
+    help_prompt: Option<String>,
+}
 
 impl HashedEventRegister<RandomState> {
     /// Create a new [`HashedEventRegister`] with the default hasher
@@ -155,8 +158,18 @@ where
     S: BuildHasher,
 {
     /// Create a new `HashedEventRegister` with the Hasher `s`
-    pub const fn new(s: S) -> Self {
-        Self(HashMap::with_hasher(s))
+    pub fn new(s: S) -> Self {
+        Self {
+            events: HashMap::with_hasher(s),
+            help_prompt: None,
+        }
+    }
+
+    /// Set the prompt shown on the pager while the help screen is open.
+    ///
+    /// By default, `"HELP"` is displayed.
+    pub fn set_help_prompt(&mut self, text: impl Into<String>) {
+        self.help_prompt = Some(text.into());
     }
 
     /// Build the help screen contents and prompt from the registered bindings.
@@ -165,13 +178,13 @@ where
     /// keys carrying a [`KeyRole`] also make up a table row under the role's
     /// label (`Exit` → `quit`, `ToggleHelp` → `help`, unless the binding has
     /// its own description) and supply the "return to pager" hint in the
-    /// footer and the prompt.
+    /// footer.
     #[must_use]
     pub fn help_text(&self) -> HelpText {
         let mut described = Vec::new();
         let mut exit_keys = Vec::new();
         let mut help_keys = Vec::new();
-        for (k, entry) in &self.0 {
+        for (k, entry) in &self.events {
             if let EventWrapper::ExactMatchEvent(Event::Key(ke)) = k {
                 match entry.role {
                     KeyRole::Exit => {
@@ -201,11 +214,10 @@ where
         } else if !hint.is_empty() {
             let _ = write!(screen, "\n\n  -- Press {hint} to return to pager --");
         }
-        let prompt = if hint.is_empty() {
-            "HELP".to_string()
-        } else {
-            format!("HELP -- Press {hint} to return to pager")
-        };
+        let prompt = self
+            .help_prompt
+            .clone()
+            .unwrap_or_else(|| "HELP".to_string());
         HelpText { screen, prompt }
     }
 
@@ -222,7 +234,7 @@ where
         &mut self,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        self.0.insert(
+        self.events.insert(
             EventWrapper::WildEvent,
             EventCallback {
                 cb: Arc::new(cb),
@@ -233,9 +245,9 @@ where
     }
 
     fn get(&self, k: &Event) -> Option<&EventReturnType> {
-        self.0
+        self.events
             .get(&k.into())
-            .map_or_else(|| self.0.get(&EventWrapper::WildEvent), Some)
+            .map_or_else(|| self.events.get(&EventWrapper::WildEvent), Some)
             .map(|entry| &entry.cb)
     }
 
@@ -264,7 +276,7 @@ where
         let v = Arc::new(cb);
         // The 0, 0 are present just to ensure everything compiles and they can be anything.
         // These values are never hashed or stored into the HashedEventRegister
-        self.0.insert(
+        self.events.insert(
             EventWrapper::ExactMatchEvent(Event::Resize(0, 0)),
             EventCallback {
                 cb: v,
@@ -276,7 +288,7 @@ where
 
     /// Removes the currently active resize event callback
     pub fn remove_resize_event(&mut self) {
-        self.0
+        self.events
             .remove(&EventWrapper::ExactMatchEvent(Event::Resize(0, 0)));
     }
 }
@@ -321,7 +333,7 @@ where
         let v = Arc::new(cb);
         let d = desc.into();
         for k in keys {
-            self.0.insert(
+            self.events.insert(
                 Event::Key(super::definitions::keydefs::parse_key_event(k)).into(),
                 EventCallback {
                     cb: v.clone(),
@@ -376,8 +388,8 @@ where
         for k in keys {
             let def: EventWrapper =
                 Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
-            assert!(self.0.contains_key(&def) && remap, "");
-            self.0.insert(
+            assert!(self.events.contains_key(&def) && remap, "");
+            self.events.insert(
                 def,
                 EventCallback {
                     cb: v.clone(),
@@ -399,7 +411,7 @@ where
     /// ```
     pub fn remove_key_events(&mut self, desc: &[&str]) {
         for k in desc {
-            self.0
+            self.events
                 .remove(&Event::Key(super::definitions::keydefs::parse_key_event(k)).into());
         }
     }
@@ -575,7 +587,7 @@ where
         let v = Arc::new(cb);
         let d = desc.into();
         for k in keys {
-            self.0.insert(
+            self.events.insert(
                 Event::Key(super::definitions::keydefs::parse_key_event(k)).into(),
                 EventCallback {
                     cb: v.clone(),
@@ -600,8 +612,8 @@ where
         let d = desc.into();
         for k in keys {
             let def = Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
-            assert!(self.0.contains_key(&def) && remap, "");
-            self.0.insert(
+            assert!(self.events.contains_key(&def) && remap, "");
+            self.events.insert(
                 def,
                 EventCallback {
                     cb: v.clone(),
@@ -642,7 +654,7 @@ where
     ) {
         let v = Arc::new(cb);
         for k in desc {
-            self.0.insert(
+            self.events.insert(
                 Event::Mouse(super::definitions::mousedefs::parse_mouse_event(k)).into(),
                 EventCallback {
                     cb: v.clone(),
@@ -681,8 +693,8 @@ where
         for k in desc {
             let def: EventWrapper =
                 Event::Mouse(super::definitions::mousedefs::parse_mouse_event(k)).into();
-            assert!(self.0.contains_key(&def) && remap, "");
-            self.0.insert(
+            assert!(self.events.contains_key(&def) && remap, "");
+            self.events.insert(
                 def,
                 EventCallback {
                     cb: v.clone(),
@@ -704,7 +716,7 @@ where
     /// ```
     pub fn remove_mouse_events(&mut self, mouse: &[&str]) {
         for k in mouse {
-            self.0
+            self.events
                 .remove(&Event::Mouse(super::definitions::mousedefs::parse_mouse_event(k)).into());
         }
     }

@@ -54,7 +54,7 @@
 use crate::minus_core::utils::{LinesRowMap, display, term};
 use crate::screen::Screen;
 use crate::{LineNumbers, PagerState};
-use crate::{error::MinusError, input::HashedEventRegister, minus_core::utils, screen};
+use crate::{error::MinusError, input::HashedEventRegister, input::InputEvent, minus_core::utils, screen};
 use crossterm::{
     cursor::{self, MoveTo},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -138,6 +138,8 @@ pub struct SearchOpts<'a> {
     /// Whether smart case search is enabled
     pub smart_case: bool,
     compiled_regex: Option<Regex>,
+    /// Upper mark corresponding to the current incremental search preview
+    pub preview_upper_mark: Option<usize>,
 }
 
 /// Options to control incremental search
@@ -204,6 +206,7 @@ impl<'a> From<&'a PagerState> for SearchOpts<'a> {
             smart_case: ps.search_state.smart_case,
             compiled_regex: None,
             search_mode: ps.search_state.search_mode,
+            preview_upper_mark: None,
         }
     }
 }
@@ -328,7 +331,7 @@ fn preview_line<'a>(
 fn incremental_preview<'a>(
     iso: &IncrementalSearchOpts<'a>,
     query: &'a Regex,
-) -> Option<Vec<Cow<'a, str>>> {
+) -> Option<(usize, Vec<Cow<'a, str>>)> {
     if iso.writable_rows == 0 {
         return None;
     }
@@ -366,6 +369,7 @@ fn incremental_preview<'a>(
     // near the EOF, it might not fill up completely and show blank lines on the display.
     // We fix this by filling visible_lines by as many rows such that a pageful of data can be
     // displayed.
+    let mut clamped_upper_mark = None;
     if let Some(um) = upper_mark
         && visible_lines.len() < iso.writable_rows
     {
@@ -385,6 +389,7 @@ fn incremental_preview<'a>(
                 .map(Into::into),
         );
         visible_lines.rotate_left(shift);
+        clamped_upper_mark = Some(start);
     }
 
     if upper_mark.is_none() {
@@ -410,8 +415,9 @@ fn incremental_preview<'a>(
         }
     }
 
-    if upper_mark.is_some() {
-        Some(visible_lines)
+    if let Some(um) = upper_mark {
+        let preview_upper_mark = clamped_upper_mark.unwrap_or(um);
+        Some((preview_upper_mark, visible_lines))
     } else {
         None
     }
@@ -425,14 +431,14 @@ fn incremental_preview<'a>(
 /// # Errors
 /// This function will returns a `Err(MinusError)` if any operation on the terminal failed to
 /// execute.
-fn run_incremental_search<'a, F, O>(
+fn run_incremental_search<F, O>(
     out: &mut O,
-    so: &'a SearchOpts<'a>,
+    so: &mut SearchOpts<'_>,
     incremental_search_condition: F,
 ) -> crate::Result<()>
 where
     O: Write,
-    F: Fn(&'a SearchOpts) -> bool,
+    F: Fn(&SearchOpts<'_>) -> bool,
 {
     let Some(iso) = so.incremental_search_options.as_ref() else {
         return Ok(());
@@ -468,16 +474,20 @@ where
     // current query isn't a valid regex or the incremental search condition has returned false
     // then
     if !should_proceed {
+        so.preview_upper_mark = None;
         reset_screen(out, so)?;
         return Ok(());
     }
 
     let query = so.compiled_regex.as_ref().unwrap();
 
-    let Some(visible_lines) = incremental_preview(iso, query) else {
+    let Some((preview_upper_mark, visible_lines)) = incremental_preview(iso, query) else {
+        so.preview_upper_mark = None;
         reset_screen(out, so)?;
         return Ok(());
     };
+
+    so.preview_upper_mark = Some(preview_upper_mark);
 
     // Draw the incrementally searched lines from upper mark
     display::write_text_checked(
@@ -544,7 +554,7 @@ where
     match so.ev.as_ref().unwrap() {
         Event::Key(KeyEvent { kind, .. }) if *kind != KeyEventKind::Press => (),
         // If Esc is pressed, cancel the search and also make sure that the search query is
-        // ")cleared
+        // cleared
         Event::Key(KeyEvent {
             code: KeyCode::Esc,
             modifiers: KeyModifiers::NONE,
@@ -698,6 +708,27 @@ where
     Ok(())
 }
 
+fn redraw_search_screen(
+    out: &mut impl std::io::Write,
+    ps: &mut PagerState,
+    so: &SearchOpts<'_>,
+) -> crate::Result {
+    term::move_cursor(out, 0, 0, false)?;
+    crossterm::queue!(out, Clear(ClearType::All))?;
+    display::write_from_pagerstate(out, ps)?;
+    term::move_cursor(out, 0, so.rows, false)?;
+    write!(
+        out,
+        "{}{}{}",
+        Clear(ClearType::CurrentLine),
+        so.search_char,
+        so.string
+    )?;
+    term::move_cursor(out, so.cursor_position, so.rows, false)?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Fetch the search query
 ///
 /// The function will change the prompt to `/` for Forward search or `?` for Reverse search.
@@ -708,7 +739,7 @@ where
 #[cfg(feature = "search")]
 pub(crate) fn fetch_input(
     out: &mut impl std::io::Write,
-    ps: &PagerState,
+    ps: &mut PagerState,
 ) -> Result<FetchInputResult, MinusError> {
     // Set the search character to show at column 0
     let search_char = if ps.search_state.search_mode == SearchMode::Forward {
@@ -722,6 +753,7 @@ pub(crate) fn fetch_input(
     // - Clear the prompt
     // - Write the search character and
     // - Show the cursor
+    let initial_upper_mark = ps.upper_mark;
     term::move_cursor(out, 0, ps.rows.try_into().unwrap(), false)?;
     write!(
         out,
@@ -732,23 +764,145 @@ pub(crate) fn fetch_input(
     )?;
     out.flush()?;
 
-    let mut search_opts = SearchOpts::from(ps);
+    let mut search_opts: SearchOpts<'static> = SearchOpts {
+        ev: None,
+        string: String::with_capacity(200),
+        input_status: InputStatus::Active,
+        cursor_position: 1,
+        word_index: Vec::with_capacity(200),
+        search_char,
+        rows: ps.rows.try_into().unwrap(),
+        cols: ps.cols.try_into().unwrap(),
+        incremental_search_options: None,
+        smart_case: ps.search_state.smart_case,
+        compiled_regex: None,
+        search_mode: ps.search_state.search_mode,
+        preview_upper_mark: None,
+    };
 
     // Fetch events from the terminal and handle them
     loop {
         if event::poll(Duration::from_millis(100)).map_err(|e| MinusError::HandleEvent(e.into()))? {
             let ev = event::read().map_err(|e| MinusError::HandleEvent(e.into()))?;
-            search_opts.ev = Some(ev);
-            handle_key_press(
-                out,
-                &mut search_opts,
-                &ps.search_state.incremental_search_condition,
-            )?;
-            search_opts.ev = None;
+            match ev {
+                Event::Mouse(me) => {
+                    let input = ps.input_classifier.classify_input(Event::Mouse(me), ps);
+                    if let Some(input_event) = input {
+                        let mut should_redraw = false;
+                        match input_event {
+                            InputEvent::StartSelection { x, y } => {
+                                if let Some(selection) = ps.selection_from_coordinates(x, y) {
+                                    ps.selection_anchor = Some(selection);
+                                    ps.selection = Some(selection);
+                                    should_redraw = true;
+                                }
+                            }
+                            InputEvent::UpdateSelection { x, y } => {
+                                if ps.selection_anchor.is_some() {
+                                    let writable_rows = ps.rows.saturating_sub(1);
+                                    if writable_rows > 0 {
+                                        let row_count = ps.screen.formatted_lines_count();
+                                        let max_upper_mark = row_count.saturating_sub(writable_rows);
+                                        let mut selection_y = usize::from(y);
+
+                                        if y == 0 {
+                                            let next = ps.upper_mark.saturating_sub(1);
+                                            if next != ps.upper_mark {
+                                                ps.upper_mark = next;
+                                                should_redraw = true;
+                                            }
+                                            selection_y = 0;
+                                        } else if selection_y >= writable_rows {
+                                            let next = ps.upper_mark.saturating_add(1).min(max_upper_mark);
+                                            if next != ps.upper_mark {
+                                                ps.upper_mark = next;
+                                                should_redraw = true;
+                                            }
+                                            selection_y = writable_rows.saturating_sub(1);
+                                        }
+
+                                        #[allow(clippy::cast_possible_truncation)]
+                                        if let Some(selection) = ps.selection_from_coordinates(x, selection_y as u16)
+                                            && ps.selection != Some(selection)
+                                        {
+                                            ps.selection = Some(selection);
+                                            should_redraw = true;
+                                        }
+                                    }
+                                }
+                            }
+                            InputEvent::ClearSelection => {
+                                if ps.selection.is_some() || ps.selection_anchor.is_some() {
+                                    ps.clear_selection();
+                                    should_redraw = true;
+                                }
+                            }
+                            InputEvent::UpdateUpperMark(mark) => {
+                                if ps.upper_mark != mark {
+                                    ps.upper_mark = mark;
+                                    should_redraw = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if should_redraw {
+                            redraw_search_screen(out, ps, &search_opts)?;
+                        }
+                    }
+                }
+                Event::Key(KeyEvent {
+                    code: KeyCode::Esc,
+                    modifiers: KeyModifiers::NONE,
+                    ..
+                }) if ps.selection.is_some() || ps.selection_anchor.is_some() => {
+                    ps.clear_selection();
+                    redraw_search_screen(out, ps, &search_opts)?;
+                }
+                _ => {
+                    let mut iso = IncrementalSearchOpts::from(&*ps);
+                    iso.initial_upper_mark = initial_upper_mark;
+                    let mut so = SearchOpts {
+                        ev: Some(ev),
+                        string: std::mem::take(&mut search_opts.string),
+                        input_status: search_opts.input_status,
+                        cursor_position: search_opts.cursor_position,
+                        word_index: std::mem::take(&mut search_opts.word_index),
+                        search_char: search_opts.search_char,
+                        rows: search_opts.rows,
+                        cols: search_opts.cols,
+                        incremental_search_options: Some(iso),
+                        smart_case: search_opts.smart_case,
+                        compiled_regex: search_opts.compiled_regex.take(),
+                        search_mode: search_opts.search_mode,
+                        preview_upper_mark: search_opts.preview_upper_mark,
+                    };
+                    handle_key_press(
+                        out,
+                        &mut so,
+                        &ps.search_state.incremental_search_condition,
+                    )?;
+                    search_opts.string = so.string;
+                    search_opts.input_status = so.input_status;
+                    search_opts.cursor_position = so.cursor_position;
+                    search_opts.word_index = so.word_index;
+                    search_opts.smart_case = so.smart_case;
+                    search_opts.compiled_regex = so.compiled_regex;
+                    search_opts.preview_upper_mark = so.preview_upper_mark;
+
+                    if let Some(um) = search_opts.preview_upper_mark {
+                        ps.upper_mark = um;
+                    } else {
+                        ps.upper_mark = initial_upper_mark;
+                    }
+                }
+            }
         }
         if search_opts.input_status.done() {
             break;
         }
+    }
+    if search_opts.input_status == InputStatus::Cancelled {
+        ps.upper_mark = initial_upper_mark;
     }
     // Teardown: almost opposite of setup
     term::move_cursor(out, 0, ps.rows.try_into().unwrap(), false)?;
@@ -991,6 +1145,7 @@ mod tests {
                 smart_case: false,
                 compiled_regex: None,
                 search_mode: sm,
+                preview_upper_mark: None,
             }
         }
 
@@ -1290,6 +1445,29 @@ mod tests {
         assert!(re.is_match("hello"));
         assert!(!re.is_match("HELLO"));
         assert!(!re.is_match("Hello"));
+    }
+
+    #[test]
+    fn test_incremental_search_preview_upper_mark() {
+        let mut ps = crate::PagerState::new().unwrap();
+        ps.search_state.search_mode = crate::SearchMode::Forward;
+        ps.rows = 10;
+        ps.cols = 80;
+        let text = (0..50).map(|i| format!("line {i}\n")).collect::<String>();
+        ps.screen.orig_text = text;
+        ps.reformat_display();
+
+        let mut out = Vec::new();
+        let mut so = super::SearchOpts::from(&ps);
+        so.string = "line 25".to_string();
+        so.compiled_regex = super::compile_regex(&so.string, false);
+        super::run_incremental_search(&mut out, &mut so, |_| true).unwrap();
+        assert_eq!(so.preview_upper_mark, Some(25));
+
+        so.string = "nonexistent".to_string();
+        so.compiled_regex = super::compile_regex(&so.string, false);
+        super::run_incremental_search(&mut out, &mut so, |_| true).unwrap();
+        assert_eq!(so.preview_upper_mark, None);
     }
 
     #[test]

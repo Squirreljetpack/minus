@@ -53,6 +53,7 @@ pub enum Command {
     SetSelectionHintStyle(ContentStyle),
     ShowPrompt(bool),
     SetPrompt(String),
+    SetHelpPrompt(String),
 
     // Screen output configurations
     LineWrapping(bool),
@@ -82,6 +83,7 @@ impl PartialEq for Command {
             (Self::SetData(d1), Self::SetData(d2))
             | (Self::AppendData(d1), Self::AppendData(d2))
             | (Self::SetPrompt(d1), Self::SetPrompt(d2))
+            | (Self::SetHelpPrompt(d1), Self::SetHelpPrompt(d2))
             | (Self::SendMessage(d1), Self::SendMessage(d2))
             | (Self::SendToast(d1), Self::SendToast(d2))
             | (Self::SetSelectionHint(d1), Self::SetSelectionHint(d2)) => d1 == d2,
@@ -119,6 +121,7 @@ impl Debug for Command {
             Self::GoToLine(line) => write!(f, "GoToLine({line})"),
             Self::GoToLineWhenReady(line) => write!(f, "GoToLineWhenReady({line})"),
             Self::SetPrompt(text) => write!(f, "SetPrompt({text:?})"),
+            Self::SetHelpPrompt(text) => write!(f, "SetHelpPrompt({text:?})"),
             Self::SendMessage(text) => write!(f, "SendMessage({text:?})"),
             Self::SendToast(text) => write!(f, "SendToast({text:?})"),
             Self::SetSelectionHint(text) => write!(f, "SetSelectionHint({text:?})"),

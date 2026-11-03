@@ -607,10 +607,7 @@ fn test_help_key() {
             .screen
             .contains("-- Press Ctrl-c, q or Alt-h to return to pager --")
     );
-    assert_eq!(
-        reg_roles.prompt,
-        "HELP -- Press Ctrl-c, q or Alt-h to return to pager"
-    );
+    assert_eq!(reg_roles.prompt, "HELP");
 
     // Descriptions-less register falls back to an explanatory screen
     let mut reg_empty = HashedEventRegister::with_default_hasher();
@@ -627,10 +624,12 @@ fn test_help_key() {
     let default_reg = HashedEventRegister::default();
     let trait_screen = pager.input_classifier.help_text().unwrap();
     assert_eq!(trait_screen.screen, default_reg.help_text().screen);
-    assert_eq!(
-        default_reg.help_text().prompt,
-        "HELP -- Press Ctrl-c, q to return to pager"
-    );
+    assert_eq!(default_reg.help_text().prompt, "HELP");
+
+    // Client-set help prompt overrides default "HELP"
+    let mut reg_custom = HashedEventRegister::default();
+    reg_custom.set_help_prompt("CUSTOM HELP PROMPT");
+    assert_eq!(reg_custom.help_text().prompt, "CUSTOM HELP PROMPT");
 }
 
 #[test]

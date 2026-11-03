@@ -205,6 +205,8 @@ pub struct PagerState {
     /// Logical line requested before the content could fill a page below it.
     /// See [`go_to_line_when_ready`](crate::pager::Pager::go_to_line_when_ready).
     pub(crate) pending_go_to_line: Option<usize>,
+    /// Client-configured prompt shown while help screen is active.
+    pub help_prompt: Option<String>,
     /// Saved state while help screen is active.
     pub(crate) help_state: Option<HelpState>,
     /// The output sink configured for the pager.
@@ -275,6 +277,7 @@ impl PagerState {
             toast: None,
             selection_hint: None,
             selection_hint_style: default_hint_style(),
+            help_prompt: None,
             screen: Screen::default(),
             selection: None,
             displayed_prompt: String::new(),
@@ -519,6 +522,7 @@ impl PagerState {
         self.left_mark = 0;
         self.follow_output = false;
         self.line_numbers = LineNumbers::Disabled;
+        let prompt = self.help_prompt.clone().unwrap_or(prompt);
         self.prompt = prompt;
         self.message = None;
         self.toast = None;

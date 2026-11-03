@@ -426,6 +426,14 @@ pub fn handle_event(
             p.format_prompt();
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
+        Command::SetHelpPrompt(text) => {
+            p.help_prompt = Some(text);
+            if p.help_state.is_some() {
+                p.prompt = p.help_prompt.clone().unwrap_or_default();
+                p.format_prompt();
+                command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+            }
+        }
         Command::SetLineNumbers(ln) => {
             p.line_numbers = ln;
             p.reformat_display();
@@ -571,6 +579,8 @@ pub fn handle_io_command(
                 }
                 compiled_regex
             } else {
+                p.search_mode = search::SearchMode::Unknown;
+                p.format_prompt();
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
                 return Ok(());
             };
