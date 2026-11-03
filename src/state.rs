@@ -19,7 +19,12 @@ use crate::{
     },
     screen::{self, Screen},
 };
+use crossterm::style::ContentStyle;
 use crossterm::terminal;
+use crossterm::{
+    queue,
+    style::{Color, SetStyle},
+};
 use parking_lot::Mutex;
 #[cfg(feature = "search")]
 use std::collections::BTreeSet;
@@ -129,6 +134,11 @@ pub struct PagerState {
     /// [`Pager::set_selection_hint`](crate::pager::Pager::set_selection_hint);
     /// the pager itself shows and hides it as selections start and end.
     pub selection_hint: Option<String>,
+    /// Style of the selection-hint bar; see
+    /// [`Pager::set_selection_hint_style`](crate::pager::Pager::set_selection_hint_style).
+    /// Defaults to the unmuted look: bright white on the prompt bar
+    /// background, no bold.
+    pub(crate) selection_hint_style: ContentStyle,
     /// The upper bound of scrolling.
     ///
     /// This is useful for keeping track of the range of lines which are currently being displayed on
@@ -201,6 +211,25 @@ pub struct PagerState {
     pub output_sink: Arc<Mutex<Box<dyn OutputSink>>>,
 }
 
+/// Default style for the selection-hint bar: bright white on the prompt
+/// bar background, no bold (the hint must not fade in like the dim prompt
+/// style nor shout in a color).
+pub(crate) fn default_hint_style() -> ContentStyle {
+    ContentStyle {
+        foreground_color: Some(Color::Grey),
+        background_color: Some(Color::Black),
+        ..ContentStyle::default()
+    }
+}
+
+/// Render a style into the SGR prefix that [`SetStyle`] writes for it (the
+/// terminating reset is applied by `format_prompt` itself).
+fn style_prefix(style: ContentStyle) -> String {
+    let mut prefixed = Vec::new();
+    let _ = queue!(prefixed, SetStyle(style));
+    String::from_utf8_lossy(&prefixed).into_owned()
+}
+
 impl PagerState {
     pub(crate) fn new() -> Result<Self, TermError> {
         #[cfg(not(test))]
@@ -245,6 +274,7 @@ impl PagerState {
             message: None,
             toast: None,
             selection_hint: None,
+            selection_hint_style: default_hint_style(),
             screen: Screen::default(),
             selection: None,
             displayed_prompt: String::new(),
@@ -350,7 +380,6 @@ impl PagerState {
         const INPUT_SPEC: &str = "\x1b[30;43m";
         const MSG_SPEC: &str = "\x1b[30;1;41m";
         const TOAST_SPEC: &str = "\x1b[30;1;45m";
-        const SEL_HINT_SPEC: &str = "\x1b[40;97m";
         const RESET: &str = "\x1b[0m";
         const FOLLOW_MODE_SPEC: &str = "\x1b[1m";
 
@@ -425,7 +454,7 @@ impl PagerState {
         if self.toast.is_some() {
             format_string.push_str(TOAST_SPEC);
         } else if selection_hint.is_some() {
-            format_string.push_str(SEL_HINT_SPEC);
+            format_string.push_str(&style_prefix(self.selection_hint_style));
         } else if self.message.is_some() {
             format_string.push_str(MSG_SPEC);
         } else {
@@ -889,7 +918,10 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PagerState, Selection, highlight_visible_range, strip_ansi};
+    use super::{
+        PagerState, Selection, default_hint_style, highlight_visible_range, strip_ansi,
+        style_prefix,
+    };
     use crate::LineNumbers;
 
     #[test]
@@ -1028,6 +1060,7 @@ mod tests {
     fn set_selection_hint_swaps_the_prompt_while_selections_are_active() {
         use crate::minus_core::commands::Command;
         use crate::minus_core::{CommandQueue, ev_handler::handle_event};
+        use crossterm::style::{Color, ContentStyle};
         use std::sync::{Arc, atomic::AtomicBool};
 
         let mut ps = PagerState::new().unwrap();
@@ -1059,8 +1092,30 @@ mod tests {
         assert!(ps.displayed_prompt.contains("Esc to clear"));
         assert!(!ps.displayed_prompt.contains("my prompt"));
         // The default style keeps the hint unmuted and unbolded
-        assert!(ps.displayed_prompt.contains("\x1b[40;97m"));
-        assert!(!ps.displayed_prompt.contains("\x1b[1;"));
+        assert!(
+            ps.displayed_prompt
+                .contains(&style_prefix(default_hint_style()))
+        );
+        assert!(!ps.displayed_prompt.contains("\x1b[1m"));
+
+        // An explicit style replaces the default
+        let highlighted = ContentStyle {
+            foreground_color: Some(Color::Black),
+            background_color: Some(Color::Cyan),
+            ..ContentStyle::default()
+        };
+        handle_event(
+            Command::SetSelectionHintStyle(highlighted),
+            &mut ps,
+            &mut CommandQueue::new_zero(),
+            &Arc::new(AtomicBool::new(false)),
+        );
+        ps.format_prompt();
+        assert!(ps.displayed_prompt.contains(&style_prefix(highlighted)));
+        assert!(
+            !ps.displayed_prompt
+                .contains(&style_prefix(default_hint_style()))
+        );
 
         // Clearing restores the plain prompt
         ps.clear_selection();

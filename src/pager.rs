@@ -8,6 +8,7 @@ use crate::{
     minus_core::commands::Command,
 };
 use crossbeam_channel::{Receiver, Sender};
+use crossterm::style::ContentStyle;
 use std::fmt;
 
 #[cfg(feature = "search")]
@@ -242,6 +243,34 @@ impl Pager {
             "Selection hint cannot contain newlines"
         );
         Ok(self.tx.send(Command::SetSelectionHint(text))?)
+    }
+
+    /// Style the selection-hint bar
+    ///
+    /// [`PagerState`] already renders the hint unmuted: bright white on the
+    /// prompt bar background, no bold, so the hint stays legible where the
+    /// dim prompt style would let it fade in. Pass a
+    /// [`ContentStyle`](crate::ContentStyle) to control fg/bg/attributes
+    /// yourself, e.g. a bright-cyan bar:
+    ///
+    /// ```
+    /// use minus::{Color, ContentStyle, Pager};
+    ///
+    /// let pager = Pager::new();
+    /// pager
+    ///     .set_selection_hint_style(ContentStyle {
+    ///         foreground_color: Some(Color::Black),
+    ///         background_color: Some(Color::Cyan),
+    ///         ..ContentStyle::default()
+    ///     })
+    ///     .expect("Failed to send data to the pager");
+    /// ```
+    ///
+    /// # Errors
+    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver
+    pub fn set_selection_hint_style(&self, style: ContentStyle) -> Result<(), MinusError> {
+        Ok(self.tx.send(Command::SetSelectionHintStyle(style))?)
     }
 
     /// Set the default exit strategy.

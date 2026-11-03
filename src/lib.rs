@@ -265,6 +265,13 @@ pub enum LineNumbers {
     AlwaysOff,
 }
 
+/// `crossterm`'s content style type, re-exported so hosts configuring the
+/// selection-hint bar ([`Pager::set_selection_hint_style`](crate::pager::Pager::set_selection_hint_style))
+/// need not match crossterm versions themselves.
+///
+/// See the types module of crossterm to explore more style-related items.
+pub use crossterm::style::{Color, ContentStyle};
+
 impl LineNumbers {
     const EXTRA_PADDING: usize = 5;
     /// Returns `true` if `self` can be inverted (i.e, `!self != self`), see

@@ -421,6 +421,11 @@ pub fn handle_event(
             p.format_prompt();
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
+        Command::SetSelectionHintStyle(style) => {
+            p.selection_hint_style = style;
+            p.format_prompt();
+            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+        }
         Command::SetLineNumbers(ln) => {
             p.line_numbers = ln;
             p.reformat_display();

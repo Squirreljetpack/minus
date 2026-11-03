@@ -11,6 +11,7 @@ use crate::{
     input::{InputClassifier, InputEvent},
     minus_core::utils::display::AppendStyle,
 };
+use crossterm::style::ContentStyle;
 
 #[cfg(feature = "search")]
 use crate::search::SearchOpts;
@@ -49,6 +50,7 @@ pub enum Command {
     SendMessage(String),
     SendToast(String),
     SetSelectionHint(String),
+    SetSelectionHintStyle(ContentStyle),
     ShowPrompt(bool),
     SetPrompt(String),
 
@@ -83,6 +85,7 @@ impl PartialEq for Command {
             | (Self::SendMessage(d1), Self::SendMessage(d2))
             | (Self::SendToast(d1), Self::SendToast(d2))
             | (Self::SetSelectionHint(d1), Self::SetSelectionHint(d2)) => d1 == d2,
+            (Self::SetSelectionHintStyle(d1), Self::SetSelectionHintStyle(d2)) => d1 == d2,
             (Self::LineWrapping(d1), Self::LineWrapping(d2)) => d1 == d2,
             (Self::SetLineNumbers(d1), Self::SetLineNumbers(d2)) => d1 == d2,
             (Self::ShowPrompt(d1), Self::ShowPrompt(d2)) => d1 == d2,
@@ -119,6 +122,7 @@ impl Debug for Command {
             Self::SendMessage(text) => write!(f, "SendMessage({text:?})"),
             Self::SendToast(text) => write!(f, "SendToast({text:?})"),
             Self::SetSelectionHint(text) => write!(f, "SetSelectionHint({text:?})"),
+            Self::SetSelectionHintStyle(style) => write!(f, "SetSelectionHintStyle({style:?})"),
             Self::SetLineNumbers(ln) => write!(f, "SetLineNumbers({ln:?})"),
             Self::LineWrapping(lw) => write!(f, "LineWrapping({lw:?})"),
             Self::SetExitStrategy(es) => write!(f, "SetExitStrategy({es:?})"),
