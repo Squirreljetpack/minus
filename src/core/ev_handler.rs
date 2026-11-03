@@ -110,11 +110,6 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::StartSelection { x, y }) => {
-            #[cfg(feature = "search")]
-            if p.search_state.search_term.is_some() {
-                return;
-            }
-
             if let Some(selection) = p.selection_from_coordinates(x, y) {
                 p.selection_anchor = Some(selection);
                 p.selection = Some(selection);
@@ -125,11 +120,6 @@ pub fn handle_event(
             }
         }
         Command::UserInput(InputEvent::UpdateSelection { x, y }) => {
-            #[cfg(feature = "search")]
-            if p.search_state.search_term.is_some() {
-                return;
-            }
-
             if p.selection_anchor.is_none() {
                 return;
             }
@@ -1055,6 +1045,58 @@ mod tests {
 
         assert_eq!(ps.selection, None);
         assert_eq!(ps.selection_anchor, None);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn selection_works_during_search_mode() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 10;
+        ps.cols = 80;
+        ps.screen.orig_text = "hello world\nsecond line\nthird line\n".to_string();
+        ps.search_state.search_term = Some(regex::Regex::new("world").unwrap());
+        ps.reformat_display();
+
+        let mut command_queue = CommandQueue::new_zero();
+
+        handle_event(
+            Command::UserInput(InputEvent::StartSelection { x: 0, y: 0 }),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        assert_eq!(
+            ps.selection_anchor,
+            Some(Selection {
+                absolute_row: 0,
+                col: 0
+            })
+        );
+        assert_eq!(ps.selection, ps.selection_anchor);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+
+        handle_event(
+            Command::UserInput(InputEvent::UpdateSelection { x: 5, y: 1 }),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        assert_eq!(
+            ps.selection,
+            Some(Selection {
+                absolute_row: 1,
+                col: 5
+            })
+        );
         assert_eq!(
             command_queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
