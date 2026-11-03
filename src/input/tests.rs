@@ -531,18 +531,57 @@ fn test_help_key() {
 
     // Dynamic help generation with described keys and omitted empty descriptions
     let mut reg_dynamic = HashedEventRegister::with_default_hasher();
-    reg_dynamic.add_described_key_events(&["q", "c-c"], "quit", |_, _| InputEvent::Exit);
     reg_dynamic.add_described_key_events(&["j", "down"], "scroll down", |_, _| {
         InputEvent::UpdateUpperMark(1)
     });
     // Undescribed key (empty description) should not appear in help text
     reg_dynamic.add_key_events(&["x"], |_, _| InputEvent::Exit);
 
-    let help = reg_dynamic.format_help();
-    assert!(help.contains("q, Ctrl-c") || help.contains("Ctrl-c, q"));
-    assert!(help.contains("quit"));
-    assert!(help.contains("j, Down") || help.contains("Down, j"));
-    assert!(help.contains("scroll down"));
-    assert!(!help.contains(" x "));
-    assert!(help.contains("COMMAND SUMMARY"));
+    let help = reg_dynamic.help_text();
+    assert!(help.screen.contains("COMMAND SUMMARY"));
+    assert!(help.screen.contains("Down, j"));
+    assert!(help.screen.contains("scroll down"));
+    assert!(!help.screen.contains(" x "));
+    // No exit/help keys are role-tagged: no hint is shown and the prompt is plain
+    assert!(!help.screen.contains("return to pager"));
+    assert_eq!(help.prompt, "HELP");
+
+    // Role-tagged exit and help keys derive both the footer and the prompt
+    let mut reg_roles = HashedEventRegister::default();
+    reg_roles.add_exit_key(&[]);
+    reg_roles.add_help_key(&[]);
+    let reg_roles = reg_roles.help_text();
+    assert!(reg_roles.screen.contains("COMMAND SUMMARY"));
+    assert!(reg_roles.screen.contains("quit"));
+    assert!(reg_roles.screen.contains("help"));
+    assert!(reg_roles.screen.contains("Ctrl-c, q or Alt-h"));
+    assert!(
+        reg_roles
+            .screen
+            .contains("-- Press Ctrl-c, q or Alt-h to return to pager --")
+    );
+    assert_eq!(
+        reg_roles.prompt,
+        "HELP -- Press Ctrl-c, q or Alt-h to return to pager"
+    );
+
+    // Descriptions-less register falls back to an explanatory screen
+    let mut reg_empty = HashedEventRegister::with_default_hasher();
+    reg_empty.add_key_events(&["x"], |_, _| InputEvent::Exit);
+    let help_empty = reg_empty.help_text();
+    assert!(
+        help_empty
+            .screen
+            .contains("No keybindings carry descriptions")
+    );
+    assert_eq!(help_empty.prompt, "HELP");
+
+    // The classifier trait presents the same content as the register
+    let default_reg = HashedEventRegister::default();
+    let trait_screen = pager.input_classifier.help_text().unwrap();
+    assert_eq!(trait_screen.screen, default_reg.help_text().screen);
+    assert_eq!(
+        default_reg.help_text().prompt,
+        "HELP -- Press Ctrl-c, q to return to pager"
+    );
 }

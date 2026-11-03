@@ -185,7 +185,7 @@ pub use crossterm::event as crossterm_event;
 
 #[cfg(feature = "search")]
 use crate::search::SearchMode;
-use crate::{LineNumbers, PagerState};
+use crate::{LineNumbers, PagerState, help::HelpText};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
 #[cfg_attr(
@@ -286,8 +286,15 @@ pub enum InputEvent {
 pub trait InputClassifier {
     fn classify_input(&self, ev: Event, ps: &PagerState) -> Option<InputEvent>;
 
-    /// Format dynamic help text from registered bindings, if supported.
-    fn format_help(&self) -> Option<String> {
+    /// Build the contents of the help screen from the configured bindings, if
+    /// supported.
+    ///
+    /// The default implementation returns `None`, which makes the help screen
+    /// unavailable. [`HashedEventRegister`] derives it from the binding
+    /// descriptions and the keys registered through
+    /// [`add_exit_key`](HashedEventRegister::add_exit_key) and
+    /// [`add_help_key`](HashedEventRegister::add_help_key).
+    fn help_text(&self) -> Option<HelpText> {
         None
     }
 }
@@ -303,7 +310,7 @@ pub fn generate_default_bindings<S>(map: &mut HashedEventRegister<S>)
 where
     S: std::hash::BuildHasher,
 {
-    map.add_described_key_events(&["q", "c-c"], "quit", |_, _| InputEvent::Exit);
+    map.add_exit_key(&[]);
 
     map.add_described_key_events(&["up", "k"], "scroll up", |_, ps| {
         let position = ps.prefix_num.parse::<usize>().unwrap_or(1);

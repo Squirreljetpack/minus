@@ -7,6 +7,7 @@ use crate::search::{SearchMode, SearchOpts, next_nth_match};
 use crate::{
     LineNumbers, OutputSink,
     error::{MinusError, TermError},
+    help::HelpText,
     hooks::{Hook, Hooks},
     input::{self, HashedEventRegister},
     minus_core::{
@@ -433,7 +434,15 @@ impl PagerState {
         if self.help_state.is_some() {
             return;
         }
-        let help_text = self.input_classifier.format_help().unwrap_or_default();
+        // Classifiers that do not derive help text cannot open the screen,
+        // since there is nothing to show and no listed way to return.
+        let Some(HelpText {
+            screen: help_text,
+            prompt,
+        }) = self.input_classifier.help_text()
+        else {
+            return;
+        };
 
         let saved = HelpState {
             screen: std::mem::take(&mut self.screen),
@@ -452,7 +461,7 @@ impl PagerState {
         self.left_mark = 0;
         self.follow_output = false;
         self.line_numbers = LineNumbers::Disabled;
-        self.prompt = "HELP -- Press q to return to pager".to_string();
+        self.prompt = prompt;
         self.message = None;
         self.help_state = Some(saved);
         self.reformat_display();

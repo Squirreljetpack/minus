@@ -3,6 +3,18 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fmt::Write as _;
 
+/// The help screen contents, derived from the bindings registered in an
+/// [`input classifier`](crate::input::InputClassifier).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelpText {
+    /// Text of the help screen itself: the key-binding table followed by the
+    /// "return to pager" footer hint.
+    pub screen: String,
+    /// Text shown on the pager prompt while the help screen is open, e.g.
+    /// `"HELP -- Press Ctrl-c, q or Alt-h to return to pager"`.
+    pub prompt: String,
+}
+
 /// Format a [`KeyEvent`] into a human-readable representation (e.g. `"Ctrl-c"`, `"Alt-h"`).
 #[must_use]
 pub fn format_key(ke: &KeyEvent) -> String {
@@ -24,6 +36,7 @@ pub fn format_key(ke: &KeyEvent) -> String {
     }
 
     match ke.code {
+        KeyCode::Char(c) if c == ' ' => s.push_str("Space"),
         KeyCode::Char(c) => s.push(c),
         KeyCode::Enter => s.push_str("Enter"),
         KeyCode::Tab => s.push_str("Tab"),
@@ -51,7 +64,8 @@ pub fn format_key(ke: &KeyEvent) -> String {
 
 /// Format dynamic help table from key event entries and their descriptions.
 ///
-/// Empty descriptions are omitted.
+/// Empty descriptions are omitted. Binding groups and the keys within each
+/// group are sorted, so the table is stable across runs.
 #[must_use]
 pub fn format_help_table_from_entries<'a, I>(entries: I) -> String
 where
@@ -72,6 +86,10 @@ where
             groups.push((trimmed_desc, vec![key_str]));
         }
     }
+    groups.sort_by(|(d1, _), (d2, _)| d1.cmp(d2));
+    for (_, keys) in groups.iter_mut() {
+        keys.sort();
+    }
 
     if groups.is_empty() {
         return String::new();
@@ -88,6 +106,30 @@ where
     }
 
     out
+}
+
+/// Human-readable list of the keys that leave the help screen, e.g.
+/// `"Ctrl-c, q or Alt-h"`.
+///
+/// Empty when neither group has a key, i.e. no hint would be shown.
+#[must_use]
+pub(crate) fn return_hint(exit_keys: &[String], help_keys: &[String]) -> String {
+    let mut groups = Vec::with_capacity(2);
+    if !exit_keys.is_empty() {
+        groups.push(exit_keys.join(", "));
+    }
+    if !help_keys.is_empty() {
+        groups.push(help_keys.join(", "));
+    }
+    groups.join(" or ")
+}
+
+/// Fill the help screen when no binding carries a description, so that the
+/// screen is not a blank page.
+pub(crate) fn fallback_screen() -> String {
+    "  No keybindings carry descriptions.\n\
+     Register bindings with `add_described_key_events` to fill this screen\n"
+        .to_string()
 }
 
 #[cfg(test)]
@@ -120,6 +162,14 @@ mod tests {
             state: KeyEventState::NONE,
         };
         assert_eq!(format_key(&k3), "Alt-Up");
+
+        let k4 = KeyEvent {
+            code: KeyCode::Char(' '),
+            modifiers: KeyModifiers::NONE,
+            kind: crossterm::event::KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        assert_eq!(format_key(&k4), "Space");
     }
 
     #[test]
@@ -146,11 +196,22 @@ mod tests {
         let entries = vec![(&k1, "quit"), (&k2, "quit"), (&k3, "")];
         let table = format_help_table_from_entries(entries);
         assert!(table.contains("COMMAND SUMMARY"));
-        assert!(table.contains("q, Ctrl-c"));
+        assert!(table.contains("Ctrl-c, q"));
         assert!(table.contains("quit"));
         assert!(!table.contains(" x "));
 
         let empty_table = format_help_table_from_entries(Vec::<(&KeyEvent, &str)>::new());
         assert!(empty_table.is_empty());
+    }
+
+    #[test]
+    fn test_return_hint() {
+        let mut exit = vec!["Ctrl-c".to_string(), "q".to_string()];
+        exit.sort();
+        let help = vec!["Alt-h".to_string()];
+        assert_eq!(return_hint(&exit, &help), "Ctrl-c, q or Alt-h");
+        assert_eq!(return_hint(&exit, &[]), "Ctrl-c, q");
+        assert_eq!(return_hint(&[], &help), "Alt-h");
+        assert_eq!(return_hint(&[], &[]), "");
     }
 }

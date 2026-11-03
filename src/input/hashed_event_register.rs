@@ -5,22 +5,40 @@
 //! If their is a match related to that event, the associated callback is called
 
 use super::{InputClassifier, InputEvent};
-use crate::PagerState;
+use crate::{
+    PagerState,
+    help::{HelpText, fallback_screen, format_help_table_from_entries, format_key, return_hint},
+};
 use crossterm::event::{Event, MouseEvent};
 use std::{
-    collections::HashMap, collections::hash_map::RandomState, hash::BuildHasher, hash::Hash,
-    sync::Arc,
+    borrow::Cow, collections::HashMap, collections::hash_map::RandomState, fmt::Write as _,
+    hash::BuildHasher, hash::Hash, sync::Arc,
 };
-
-use std::borrow::Cow;
 
 /// A convenient type for the return type of [`HashedEventRegister::get`]
 type EventReturnType = Arc<dyn Fn(Event, &PagerState) -> InputEvent + Send + Sync>;
+
+/// The part a binding plays in the derived pager hints.
+///
+/// Roles are only attached through [`add_help_key`](HashedEventRegister::add_help_key)
+/// and [`add_exit_key`](HashedEventRegister::add_exit_key); every other binding
+/// uses [`KeyRole::None`], which keeps it out of the derived hints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRole {
+    /// A plain binding; contributes nothing to the return-to-pager hints.
+    None,
+    /// Returns [`InputEvent::Exit`], which restores the pager while the help
+    /// screen is open and quits it otherwise.
+    Exit,
+    /// Toggles the help screen via [`InputEvent::ShowHelp`].
+    ToggleHelp,
+}
 
 #[derive(Clone)]
 struct EventCallback {
     cb: EventReturnType,
     desc: Cow<'static, str>,
+    role: KeyRole,
 }
 
 // //////////////////////////////
@@ -124,9 +142,8 @@ where
         self.get(&ev).map(|c| c(ev, ps))
     }
 
-    fn format_help(&self) -> Option<String> {
-        let h = self.format_help();
-        if h.is_empty() { None } else { Some(h) }
+    fn help_text(&self) -> Option<HelpText> {
+        Some(self.help_text())
     }
 }
 
@@ -142,14 +159,54 @@ where
         Self(HashMap::with_hasher(s))
     }
 
-    /// Format dynamic help table from all registered key bindings that have non-empty descriptions.
+    /// Build the help screen contents and prompt from the registered bindings.
+    ///
+    /// Every key binding that has a non-empty description makes up the table;
+    /// keys carrying a [`KeyRole`] also make up a table row under the role's
+    /// label (`Exit` → `quit`, `ToggleHelp` → `help`, unless the binding has
+    /// its own description) and supply the "return to pager" hint in the
+    /// footer and the prompt.
     #[must_use]
-    pub fn format_help(&self) -> String {
-        let entries = self.0.iter().filter_map(|(k, v)| match k {
-            EventWrapper::ExactMatchEvent(Event::Key(ke)) => Some((ke, v.desc.as_ref())),
-            _ => None,
-        });
-        crate::help::format_help_table_from_entries(entries)
+    pub fn help_text(&self) -> HelpText {
+        let mut described = Vec::new();
+        let mut exit_keys = Vec::new();
+        let mut help_keys = Vec::new();
+        for (k, entry) in &self.0 {
+            if let EventWrapper::ExactMatchEvent(Event::Key(ke)) = k {
+                match entry.role {
+                    KeyRole::Exit => {
+                        exit_keys.push(format_key(ke));
+                        if entry.desc.is_empty() {
+                            described.push((ke, "quit"));
+                        }
+                    }
+                    KeyRole::ToggleHelp => {
+                        help_keys.push(format_key(ke));
+                        if entry.desc.is_empty() {
+                            described.push((ke, "help"));
+                        }
+                    }
+                    KeyRole::None => {}
+                }
+                described.push((ke, entry.desc.as_ref()));
+            }
+        }
+        exit_keys.sort();
+        help_keys.sort();
+
+        let hint = return_hint(&exit_keys, &help_keys);
+        let mut screen = format_help_table_from_entries(described);
+        if screen.is_empty() {
+            screen.push_str(&fallback_screen());
+        } else if !hint.is_empty() {
+            let _ = write!(screen, "\n\n  -- Press {hint} to return to pager --");
+        }
+        let prompt = if hint.is_empty() {
+            "HELP".to_string()
+        } else {
+            format!("HELP -- Press {hint} to return to pager")
+        };
+        HelpText { screen, prompt }
     }
 
     /// Adds a callback to handle all events that failed to match
@@ -170,6 +227,7 @@ where
             EventCallback {
                 cb: Arc::new(cb),
                 desc: Cow::Borrowed(""),
+                role: KeyRole::None,
             },
         );
     }
@@ -211,6 +269,7 @@ where
             EventCallback {
                 cb: v,
                 desc: Cow::Borrowed(""),
+                role: KeyRole::None,
             },
         );
     }
@@ -267,6 +326,7 @@ where
                 EventCallback {
                     cb: v.clone(),
                     desc: d.clone(),
+                    role: KeyRole::None,
                 },
             );
         }
@@ -322,6 +382,7 @@ where
                 EventCallback {
                     cb: v.clone(),
                     desc: d.clone(),
+                    role: KeyRole::None,
                 },
             );
         }
@@ -343,9 +404,15 @@ where
         }
     }
 
-    /// Add key binding(s) to show help in the pager prompt.
+    /// Add key binding(s) to show the help screen.
     ///
-    /// If `desc` is empty, defaults to `&["m-h"]`.
+    /// If `keys` is empty, defaults to `&["m-h"]`.
+    ///
+    /// These bindings are role-tagged: the role makes the table list them as
+    /// `"help"` (unless they carry their own description) and the footer and
+    /// the HELP prompt list both these keys and the ones from
+    /// [`add_exit_key`](HashedEventRegister::add_exit_key) as the ways back
+    /// to the pager.
     ///
     /// # Example
     /// ```
@@ -357,21 +424,192 @@ where
     /// // Or specify custom keys
     /// input_register.add_help_key(&["f1"]);
     /// ```
-    pub fn add_help_key(&mut self, desc: &[&str]) {
-        let keys = if desc.is_empty() { &["m-h"][..] } else { desc };
-        self.add_described_key_events(keys, "help", |_, _| InputEvent::ShowHelp);
+    pub fn add_help_key(&mut self, keys: &[&str]) {
+        let keys = if keys.is_empty() { &["m-h"][..] } else { keys };
+        self.add_role_key_events(keys, "", KeyRole::ToggleHelp, |_, _| InputEvent::ShowHelp);
     }
 
-    /// Add key binding(s) to show help in the pager prompt with conflict checking.
+    /// Add key binding(s) to show the help screen with conflict checking.
     ///
-    /// If `desc` is empty, defaults to `&["m-h"]`.
+    /// If `keys` is empty, defaults to `&["m-h"]`.
     ///
     /// # Panics
     /// This will panic if any of the keybindings has been previously defined, unless `remap`
     /// is set to true.
-    pub fn add_help_key_checked(&mut self, desc: &[&str], remap: bool) {
-        let keys = if desc.is_empty() { &["m-h"][..] } else { desc };
-        self.add_described_key_events_checked(keys, "help", |_, _| InputEvent::ShowHelp, remap);
+    pub fn add_help_key_checked(&mut self, keys: &[&str], remap: bool) {
+        let keys = if keys.is_empty() { &["m-h"][..] } else { keys };
+        self.add_role_key_events_checked(
+            keys,
+            "",
+            KeyRole::ToggleHelp,
+            |_, _| InputEvent::ShowHelp,
+            remap,
+        );
+    }
+
+    /// Add key binding(s) that quit the pager.
+    ///
+    /// If `keys` is empty, defaults to `&["q", "c-c"]`.
+    ///
+    /// These bindings are role-tagged: the role makes the table list them as
+    /// `"quit"` (unless they carry their own description). While the help
+    /// screen is open, these keys restore the pager instead of quitting;
+    /// pressing them again on normal output exits the pager.
+    ///
+    /// # Example
+    /// ```
+    /// use minus::input::HashedEventRegister;
+    ///
+    /// let mut input_register = HashedEventRegister::default();
+    /// // Bind default q / Ctrl-c keys to quit
+    /// input_register.add_exit_key(&[]);
+    /// // Or specify custom keys
+    /// input_register.add_exit_key(&["Q"]);
+    /// ```
+    pub fn add_exit_key(&mut self, keys: &[&str]) {
+        let keys = if keys.is_empty() {
+            &["q", "c-c"][..]
+        } else {
+            keys
+        };
+        self.add_role_key_events(keys, "", KeyRole::Exit, |_, _| InputEvent::Exit);
+    }
+
+    /// Add key binding(s) that quit the pager with conflict checking.
+    ///
+    /// If `desc` is empty, defaults to `&["q", "c-c"]`.
+    ///
+    /// # Panics
+    /// This will panic if any of the keybindings has been previously defined, unless `remap`
+    /// is set to true.
+    pub fn add_exit_key_checked(&mut self, keys: &[&str], remap: bool) {
+        let keys = if keys.is_empty() {
+            &["q", "c-c"][..]
+        } else {
+            keys
+        };
+        self.add_role_key_events_checked(keys, "", KeyRole::Exit, |_, _| InputEvent::Exit, remap);
+    }
+
+    /// Add key binding(s) that copy the selection.
+    ///
+    /// If `keys` is empty, defaults to `&["y"]` with the description
+    /// `"copy selection"`. `deliver` receives the extracted selection with
+    /// ANSI sequences stripped (minus has no clipboard of its own); after it
+    /// runs, the highlight is cleared. Pressing the key on a zero-length
+    /// (plain click) selection clears that artifact without delivering, and
+    /// when nothing is selected the key is a no-op.
+    ///
+    /// # Example
+    /// ```
+    /// use minus::input::HashedEventRegister;
+    ///
+    /// let mut input_register = HashedEventRegister::default();
+    /// input_register.add_copy_key(&["y"], |text| {
+    ///     deliver_to_clipboard(text);
+    /// });
+    /// # fn deliver_to_clipboard(_: &str) {}
+    /// ```
+    pub fn add_copy_key(&mut self, keys: &[&str], deliver: impl Fn(&str) + Send + Sync + 'static) {
+        let deliver = Arc::new(deliver);
+        let keys = if keys.is_empty() { &["y"][..] } else { keys };
+        self.add_role_key_events(keys, "copy selection", KeyRole::None, move |_, ps| {
+            if ps.selection.is_some() && ps.selection != ps.selection_anchor {
+                if let Some(text) = ps.extract_selection() {
+                    deliver(&text);
+                }
+                // An explicit copy also puts the highlight away
+                InputEvent::ClearSelection
+            } else if ps.selection.is_some() || ps.selection_anchor.is_some() {
+                // Zero-length (plain click): put the artifact away
+                InputEvent::ClearSelection
+            } else {
+                InputEvent::Ignore
+            }
+        });
+    }
+
+    /// Add key binding(s) that copy the selection with conflict checking.
+    ///
+    /// If `keys` is empty, defaults to `&["y"]`.
+    ///
+    /// # Panics
+    /// This will panic if any of the keybindings has been previously defined, unless `remap`
+    /// is set to true.
+    pub fn add_copy_key_checked(
+        &mut self,
+        keys: &[&str],
+        deliver: impl Fn(&str) + Send + Sync + 'static,
+        remap: bool,
+    ) {
+        let deliver = Arc::new(deliver);
+        let keys = if keys.is_empty() { &["y"][..] } else { keys };
+        self.add_role_key_events_checked(
+            keys,
+            "copy selection",
+            KeyRole::None,
+            move |_, ps| {
+                if ps.selection.is_some() && ps.selection != ps.selection_anchor {
+                    if let Some(text) = ps.extract_selection() {
+                        deliver(&text);
+                    }
+                    InputEvent::ClearSelection
+                } else if ps.selection.is_some() || ps.selection_anchor.is_some() {
+                    InputEvent::ClearSelection
+                } else {
+                    InputEvent::Ignore
+                }
+            },
+            remap,
+        );
+    }
+
+    /// Insert key bindings tagged with a help-related [`KeyRole`].
+    fn add_role_key_events(
+        &mut self,
+        keys: &[&str],
+        desc: impl Into<Cow<'static, str>>,
+        role: KeyRole,
+        cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
+    ) {
+        let v = Arc::new(cb);
+        let d = desc.into();
+        for k in keys {
+            self.0.insert(
+                Event::Key(super::definitions::keydefs::parse_key_event(k)).into(),
+                EventCallback {
+                    cb: v.clone(),
+                    desc: d.clone(),
+                    role,
+                },
+            );
+        }
+    }
+
+    /// Insert key bindings tagged with a help-related [`KeyRole`], with
+    /// conflict checking.
+    fn add_role_key_events_checked(
+        &mut self,
+        keys: &[&str],
+        desc: impl Into<Cow<'static, str>>,
+        role: KeyRole,
+        cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
+        remap: bool,
+    ) {
+        let v = Arc::new(cb);
+        let d = desc.into();
+        for k in keys {
+            let def = Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
+            assert!(self.0.contains_key(&def) && remap, "");
+            self.0.insert(
+                def,
+                EventCallback {
+                    cb: v.clone(),
+                    desc: d.clone(),
+                    role,
+                },
+            );
+        }
     }
 }
 
@@ -409,6 +647,7 @@ where
                 EventCallback {
                     cb: v.clone(),
                     desc: Cow::Borrowed(""),
+                    role: KeyRole::None,
                 },
             );
         }
@@ -448,6 +687,7 @@ where
                 EventCallback {
                     cb: v.clone(),
                     desc: Cow::Borrowed(""),
+                    role: KeyRole::None,
                 },
             );
         }
