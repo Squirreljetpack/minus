@@ -10,9 +10,6 @@ use crate::{
 use crossbeam_channel::{Receiver, Sender};
 use std::fmt;
 
-#[cfg(feature = "clipboard")]
-use crate::state::ClipboardHandler;
-
 #[cfg(feature = "search")]
 use crate::search::SearchOpts;
 
@@ -151,8 +148,10 @@ impl Pager {
 
     /// Send a message to be displayed the prompt area
     ///
-    /// The text message is temporary and will get cleared whenever the use
-    /// rdoes a action on the terminal like pressing a key or scrolling using the mouse.
+    /// The message is sticky: it stays until the pager restores the prompt,
+    /// which by default happens when the user presses `Enter`. Unlike a
+    /// [`toast`](Pager::send_toast), an unrelated user action does not clear
+    /// it.
     ///
     /// # Panics
     /// This function panics if the given text contains newline characters.
@@ -174,6 +173,75 @@ impl Pager {
         let text: String = text.into();
         assert!(!text.contains('\n'), "Message cannot contain newlines");
         Ok(self.tx.send(Command::SendMessage(text))?)
+    }
+
+    /// Send a toast to be displayed in the prompt area
+    ///
+    /// A toast is a transient notice: it shows up in place of the prompt and
+    /// is cleared as soon as the user does any action on the terminal, like
+    /// pressing a key or scrolling with the mouse, restoring whatever the
+    /// prompt was showing before. This makes it suitable for acknowledgements
+    /// such as "copied to clipboard" or "end of output". A message sent with
+    /// [`send_message`](Pager::send_message) keeps `RestorePrompt`'s
+    /// stickiness: it stays until the prompt is restored with `Enter` and a
+    /// toast does not wait for that.
+    ///
+    /// # Panics
+    /// This function panics if the given text contains newline characters.
+    /// This is because, the pager reserves only one line for showing the prompt
+    /// and a newline will cause it to span multiple lines, breaking the display
+    ///
+    /// # Errors
+    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver
+    ///
+    /// # Example
+    /// ```
+    /// use minus::Pager;
+    ///
+    /// let pager = Pager::new();
+    /// pager.send_toast("Copied 12 lines").expect("Failed to send data to the pager");
+    /// ```
+    pub fn send_toast(&self, text: impl Into<String>) -> Result<(), MinusError> {
+        let text: String = text.into();
+        assert!(!text.contains('\n'), "Toast cannot contain newlines");
+        Ok(self.tx.send(Command::SendToast(text))?)
+    }
+
+    /// Set the hint shown in the prompt bar while a selection is active
+    ///
+    /// While text is selected, the prompt shows this hint in place of the
+    /// regular prompt (e.g. `"Esc to clear"`); when the selection ends — by
+    /// a copy-ish `ClearSelection`, `Esc` or a click — the regular prompt
+    /// comes back automatically. Set it to describe the bindings your own
+    /// copy bindings actually use; nothing is shown while it is unset.
+    ///
+    /// This only styles the bar; wiring the copy behaviors themselves is up
+    /// to the host application, see the [input module](crate::input) docs.
+    ///
+    /// # Panics
+    /// This function panics if the given text contains newline characters.
+    /// This is because, the pager reserves only one line for showing the prompt
+    /// and a newline will cause it to span multiple lines, breaking the display
+    ///
+    /// # Errors
+    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver
+    ///
+    /// # Example
+    /// ```
+    /// use minus::Pager;
+    ///
+    /// let pager = Pager::new();
+    /// pager.set_selection_hint("Esc to clear").expect("Failed to send data to the pager");
+    /// ```
+    pub fn set_selection_hint(&self, text: impl Into<String>) -> Result<(), MinusError> {
+        let text: String = text.into();
+        assert!(
+            !text.contains('\n'),
+            "Selection hint cannot contain newlines"
+        );
+        Ok(self.tx.send(Command::SetSelectionHint(text))?)
     }
 
     /// Set the default exit strategy.
@@ -290,21 +358,6 @@ impl Pager {
         handler: Box<dyn input::InputClassifier + Send + Sync>,
     ) -> Result<(), MinusError> {
         Ok(self.tx.send(Command::SetInputClassifier(handler))?)
-    }
-
-    /// Set a callback that writes selected text to the clipboard.
-    ///
-    /// When set, the copy action (`y` or releasing the left mouse button over
-    /// a selection) writes the selected text through this callback instead of
-    /// creating a fresh `arboard::Clipboard` handle, so the application can
-    /// reuse an existing clipboard connection.
-    ///
-    /// # Errors
-    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
-    /// could not be sent to the receiver
-    #[cfg(feature = "clipboard")]
-    pub fn set_clipboard_handler(&self, handler: ClipboardHandler) -> Result<(), MinusError> {
-        Ok(self.tx.send(Command::SetClipboardHandler(handler))?)
     }
 
     /// Adds a function that will be called when the user quits the pager

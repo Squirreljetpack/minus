@@ -36,7 +36,7 @@ pub fn format_key(ke: &KeyEvent) -> String {
     }
 
     match ke.code {
-        KeyCode::Char(c) if c == ' ' => s.push_str("Space"),
+        KeyCode::Char(' ') => s.push_str("Space"),
         KeyCode::Char(c) => s.push(c),
         KeyCode::Enter => s.push_str("Enter"),
         KeyCode::Tab => s.push_str("Tab"),
@@ -86,8 +86,8 @@ where
             groups.push((trimmed_desc, vec![key_str]));
         }
     }
-    groups.sort_by(|(d1, _), (d2, _)| d1.cmp(d2));
-    for (_, keys) in groups.iter_mut() {
+    groups.sort_by_key(|(d, _)| *d);
+    for (_, keys) in &mut groups {
         keys.sort();
     }
 
@@ -201,7 +201,7 @@ mod tests {
         assert!(!table.contains(" x "));
 
         let empty_table = format_help_table_from_entries(Vec::<(&KeyEvent, &str)>::new());
-        assert!(empty_table.is_empty());
+        assert_eq!(empty_table, "");
     }
 
     #[test]

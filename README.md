@@ -50,7 +50,7 @@ downloaded from the internet.
 - Both keyboard and mouse support  
     Key bindings highly inspired by Vim and other modern text editors
 - Clutter free line numbering
-- Text selection and clipboard support
+- Text selection support with a bring-your-own clipboard hook
 - Horizontal scrolling
     Scroll not only up or down but also left and right.  
     **NOTE: ANSI escape codes are broken when scrolling horizontally which means as you scroll along the axis, you may see broken
@@ -72,7 +72,9 @@ Add minus as a dependency in your `Cargo.toml` file and enable features as you l
 
 * If you want search support inside the pager, you need to enable the `search` feature
 
-* If you want clipboard support using `aboard` inside the pager, you need to enable the `clipboard` feature
+* The pager ships no clipboard code. To make selections copyable, register a copy binding that
+reads [`PagerState::extract_selection`](https://docs.rs/matchmaker-minus/latest/matchmaker_minus/state/struct.PagerState.html#method.extract_selection)
+and forwards the text to your clipboard of choice (arboard, OSC 52, `xclip`...).
 
 ```bash
 cargo add minus

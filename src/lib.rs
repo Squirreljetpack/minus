@@ -218,10 +218,6 @@ pub use pager::Pager;
 pub use sink::OutputSink;
 pub use state::PagerState;
 
-#[cfg(feature = "clipboard")]
-#[cfg_attr(docsrs, cfg(feature = "clipboard"))]
-pub use state::ClipboardHandler;
-
 /// A convenient type for `Vec<Box<dyn FnMut() + Send + Sync + 'static>>`
 pub type ExitCallbacks = Vec<Box<dyn FnMut() + Send + Sync + 'static>>;
 
@@ -271,7 +267,6 @@ pub enum LineNumbers {
 
 impl LineNumbers {
     const EXTRA_PADDING: usize = 5;
-
     /// Returns `true` if `self` can be inverted (i.e, `!self != self`), see
     /// the documentation for the variants to know if they are invertible or
     /// not.

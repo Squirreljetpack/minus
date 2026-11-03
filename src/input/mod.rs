@@ -142,6 +142,60 @@
 //!   but crossterm will not match to it as crossterm
 //!   recognizes a `ctrl+shift+h` as `ctrl+h` when reading events from the terminal.
 //!
+//! # Copying selections
+//!
+//! The pager does not write to any clipboard itself: minus has no clipboard
+//! implementation and no dependency for one. There is no dedicated copy or
+//! selection "handler" either — a copy action is an ordinary binding whose
+//! callback reads the selection with [`PagerState::extract_selection`] and
+//! hands the text (ANSI-stripped) to the host application's clipboard
+//! mechanism of choice. Rebinding selection gestures is done through the
+//! same [`add_mouse_events`] primitives the default bindings come from.
+//!
+//! The two common release flows, composed from those primitives:
+//!
+//! **One-shot copy** — release after a real drag delivers the text and puts
+//! the highlight away; a plain click's release still just cancels:
+//!
+//! ```no_test
+//! let deliver = move |text: &str| { set_clipboard(text); send_toast("Copied!") };
+//! input_register.add_mouse_events(&["left:up"], move |_, ps| {
+//!     // Only a real drag carries text; a zero-length click copies nothing
+//!     if ps.selection.is_some() && ps.selection != ps.selection_anchor
+//!         && let Some(text) = ps.extract_selection()
+//!     {
+//!         deliver(&text);
+//!     }
+//!     InputEvent::ClearSelection
+//! });
+//! ```
+//!
+//! **Copy on select** — the same release delivers *and keeps* the highlight
+//! visible (like terminals such as VS Code); tell the pager to swap the
+//! prompt bar out for a hint of your own while a selection is active:
+//!
+//! ```no_test
+//! input_register.add_mouse_events(&["left:up"], move |_, ps| {
+//!     if ps.selection.is_some() && ps.selection != ps.selection_anchor
+//!         && let Some(text) = ps.extract_selection()
+//!     {
+//!         deliver(&text);
+//!         InputEvent::Ignore
+//!     } else {
+//!         InputEvent::ClearSelection
+//!     }
+//! });
+//! pager.set_selection_hint("Esc to clear")?;
+//! ```
+//!
+//! For an explicit key, [`add_copy_key`] binds copy-on-key with the same
+//! delivery shape (`y` by default, remappable to any binding string), and
+//! the prompt hint stays under the application's control through
+//! [`Pager::set_selection_hint`](crate::pager::Pager::set_selection_hint).
+//!
+//! The delivery callback runs on the input thread while the pager state is
+//! locked, so keep the clipboard write quick.
+
 //! # Custom Actions on User Events
 //!
 //! Sometimes you want to execute arbitrary code when a key/mouse action is pressed like fetching
@@ -225,9 +279,6 @@ pub enum InputEvent {
     UpdateSelection { x: u16, y: u16 },
     /// Clear the current mouse selection.
     ClearSelection,
-    /// Copy the current selection.
-    #[cfg(feature = "clipboard")]
-    CopySelection,
     /// Tells the event hadler to not do anything for this event
     ///
     /// This is extremely useful when you want to execute arbitrary code on events without
@@ -427,11 +478,22 @@ where
         InputEvent::UpdateSelection { x: column, y: row }
     });
 
-    #[cfg(feature = "clipboard")]
-    {
-        map.add_mouse_events(&["left:up"], |_, _| InputEvent::CopySelection);
-        map.add_key_events(&["y"], |_, _| InputEvent::CopySelection);
-    }
+    // A plain click leaves a zero-length selection; cancel it on release
+    // like most applications. A real drag keeps its highlight; whether the
+    // release copies is the host application's choice: it can rebind
+    // `left:up` with its own delivery closure composed from the same
+    // primitives (see the "Copying selections" section of the module docs).
+    // Esc simply clears an active selection.
+    map.add_described_key_events(&["esc"], "clear selection", |_, _| {
+        InputEvent::ClearSelection
+    });
+    map.add_mouse_events(&["left:up"], |_, ps| {
+        if ps.selection.is_some() && ps.selection != ps.selection_anchor {
+            InputEvent::Ignore
+        } else {
+            InputEvent::ClearSelection
+        }
+    });
 
     map.add_described_key_events(&["c-s-h", "c-h"], "toggle line wrap", |_, ps| {
         InputEvent::HorizontalScroll(!ps.screen.line_wrapping)

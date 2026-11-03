@@ -1,6 +1,6 @@
 #[cfg(feature = "search")]
 use crate::SearchMode;
-use crate::{LineNumbers, PagerState, input::InputEvent};
+use crate::{LineNumbers, PagerState, input::InputEvent, state::Selection};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind,
 };
@@ -266,7 +266,6 @@ fn test_mouse_nav() {
         );
     }
 
-    #[cfg(feature = "clipboard")]
     {
         let ev = Event::Mouse(MouseEvent {
             kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
@@ -274,7 +273,66 @@ fn test_mouse_nav() {
             column: 9,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(Some(InputEvent::CopySelection), handle_input(ev, &pager));
+        // No selection active: the release has nothing to cancel
+        assert_eq!(Some(InputEvent::ClearSelection), handle_input(ev, &pager));
+    }
+
+    {
+        // A real drag keeps the highlight after its release: only a copy
+        // binding or Esc puts a selection away
+        pager.selection_anchor = Some(Selection {
+            absolute_row: 0,
+            col: 0,
+        });
+        pager.selection = Some(Selection {
+            absolute_row: 1,
+            col: 3,
+        });
+        let ev = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            row: 1,
+            column: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(Some(InputEvent::Ignore), handle_input(ev, &pager));
+        pager.clear_selection();
+    }
+
+    {
+        // A plain click produces a zero-length selection; its release
+        // cancels it like most applications
+        pager.selection_anchor = Some(Selection {
+            absolute_row: 2,
+            col: 4,
+        });
+        pager.selection = pager.selection_anchor;
+        let ev = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            row: 2,
+            column: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(Some(InputEvent::ClearSelection), handle_input(ev, &pager));
+        pager.clear_selection();
+    }
+
+    {
+        // Esc clears an active selection
+        pager.selection_anchor = Some(Selection {
+            absolute_row: 0,
+            col: 0,
+        });
+        pager.selection = Some(Selection {
+            absolute_row: 0,
+            col: 5,
+        });
+        let ev = Event::Key(KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            kind: crossterm::event::KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        assert_eq!(Some(InputEvent::ClearSelection), handle_input(ev, &pager));
     }
 }
 
@@ -388,17 +446,6 @@ fn test_misc_events() {
             state: KeyEventState::NONE,
         });
         assert_eq!(Some(InputEvent::Number('5')), handle_input(ev, &pager));
-    }
-
-    #[cfg(feature = "clipboard")]
-    {
-        let ev = Event::Key(KeyEvent {
-            code: KeyCode::Char('y'),
-            modifiers: KeyModifiers::NONE,
-            kind: crossterm::event::KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        });
-        assert_eq!(Some(InputEvent::CopySelection), handle_input(ev, &pager));
     }
 }
 
@@ -584,4 +631,102 @@ fn test_help_key() {
         default_reg.help_text().prompt,
         "HELP -- Press Ctrl-c, q to return to pager"
     );
+}
+
+#[test]
+fn test_copy_bindings() {
+    use crate::input::HashedEventRegister;
+    use std::sync::{Arc, Mutex};
+
+    let mut pager = PagerState::new().unwrap();
+    pager.screen.orig_text = "hello world\n".to_string();
+    pager.reformat_display();
+
+    let mk_up = |row: u16, col: u16| {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            row,
+            column: col,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mk_y = || {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('y'),
+            modifiers: KeyModifiers::NONE,
+            kind: crossterm::event::KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        })
+    };
+
+    // Explicit-copy flow: y delivers the text and clears the highlight
+    let copied = Arc::new(Mutex::new(None::<String>));
+    let deliver = copied.clone();
+    let mut reg = HashedEventRegister::default();
+    reg.add_copy_key(&["y"], move |text| {
+        *deliver.lock().unwrap() = Some(text.to_string());
+    });
+    pager.input_classifier = Box::new(reg);
+
+    pager.selection_anchor = pager.selection_from_coordinates(0, 0);
+    pager.selection = pager.selection_from_coordinates(10, 0);
+    assert_eq!(
+        Some(InputEvent::ClearSelection),
+        handle_input(mk_y(), &pager)
+    );
+    assert_eq!(copied.lock().unwrap().as_deref(), Some("hello world"));
+
+    // y on a bare click copies nothing and still clears the artifact
+    *copied.lock().unwrap() = None;
+    pager.selection = pager.selection_anchor;
+    assert_eq!(
+        Some(InputEvent::ClearSelection),
+        handle_input(mk_y(), &pager)
+    );
+    assert_eq!(copied.lock().unwrap().as_deref(), None);
+    pager.clear_selection();
+
+    // y with no selection at all is a silent no-op
+    assert_eq!(Some(InputEvent::Ignore), handle_input(mk_y(), &pager));
+    assert_eq!(copied.lock().unwrap().as_deref(), None);
+
+    // Copy-on-select flow, composed from the mouse primitive: release
+    // after a real drag copies and keeps the highlight
+    let copied = Arc::new(Mutex::new(None::<String>));
+    let deliver = copied.clone();
+    let mut reg = HashedEventRegister::default();
+    let deliver_holder = deliver.clone();
+    reg.add_mouse_events(&["left:up"], move |_, ps| {
+        if ps.selection.is_some() && ps.selection != ps.selection_anchor {
+            if let Some(text) = ps.extract_selection() {
+                deliver_holder.lock().unwrap().replace(text.to_string());
+            }
+            InputEvent::Ignore
+        } else {
+            InputEvent::ClearSelection
+        }
+    });
+    pager.input_classifier = Box::new(reg);
+
+    pager.selection_anchor = pager.selection_from_coordinates(0, 0);
+    pager.selection = pager.selection_from_coordinates(10, 0);
+    assert_eq!(Some(InputEvent::Ignore), handle_input(mk_up(0, 10), &pager));
+    assert_eq!(copied.lock().unwrap().as_deref(), Some("hello world"));
+
+    // A plain click's release cancels and copies nothing
+    *copied.lock().unwrap() = None;
+    pager.selection = pager.selection_anchor;
+    assert_eq!(
+        Some(InputEvent::ClearSelection),
+        handle_input(mk_up(0, 0), &pager)
+    );
+    assert_eq!(copied.lock().unwrap().as_deref(), None);
+    pager.clear_selection();
+
+    // And releasing with nothing ongoing is a plain cancel
+    assert_eq!(
+        Some(InputEvent::ClearSelection),
+        handle_input(mk_up(3, 3), &pager)
+    );
+    assert_eq!(copied.lock().unwrap().as_deref(), None);
 }

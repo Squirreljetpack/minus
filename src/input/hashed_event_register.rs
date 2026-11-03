@@ -477,7 +477,7 @@ where
 
     /// Add key binding(s) that quit the pager with conflict checking.
     ///
-    /// If `desc` is empty, defaults to `&["q", "c-c"]`.
+    /// If `keys` is empty, defaults to `&["q", "c-c"]`.
     ///
     /// # Panics
     /// This will panic if any of the keybindings has been previously defined, unless `remap`

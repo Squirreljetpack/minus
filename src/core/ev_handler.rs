@@ -31,6 +31,13 @@ pub fn handle_event(
     command_queue: &mut CommandQueue,
     is_exited: &Arc<AtomicBool>,
 ) {
+    // A toast is acknowledged by any user input: drop it and redraw the
+    // prompt so the next commands render whatever comes without it.
+    if matches!(&ev, Command::UserInput(_)) && p.toast.take().is_some() {
+        p.format_prompt();
+        command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+    }
+
     match ev {
         Command::SetData(text) => {
             if let Some(ref mut hs) = p.help_state {
@@ -111,6 +118,9 @@ pub fn handle_event(
             if let Some(selection) = p.selection_from_coordinates(x, y) {
                 p.selection_anchor = Some(selection);
                 p.selection = Some(selection);
+                // Move the prompt bar on while a selection is active; draw_full
+                // writes the formatted prompt
+                p.format_prompt();
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
         }
@@ -167,24 +177,12 @@ pub fn handle_event(
         Command::UserInput(InputEvent::ClearSelection) => {
             if p.selection.is_some() || p.selection_anchor.is_some() {
                 p.clear_selection();
+                // Restore the prompt bar now that no selection is active
+                p.format_prompt();
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
         }
 
-        #[cfg(feature = "clipboard")]
-        Command::UserInput(InputEvent::CopySelection) => {
-            if let Some(text) = p.extract_selection() {
-                if let Some(handler) = p.clipboard_handler.as_ref() {
-                    handler(&text);
-                } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(text);
-                }
-            }
-            if p.selection.is_some() || p.selection_anchor.is_some() {
-                p.clear_selection();
-                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-            }
-        }
         Command::UserInput(InputEvent::RestorePrompt) => {
             if p.help_state.is_some() {
                 p.exit_help();
@@ -413,6 +411,16 @@ pub fn handle_event(
             p.format_prompt();
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
+        Command::SendToast(text) => {
+            p.toast = Some(text);
+            p.format_prompt();
+            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+        }
+        Command::SetSelectionHint(text) => {
+            p.selection_hint = Some(text);
+            p.format_prompt();
+            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+        }
         Command::SetLineNumbers(ln) => {
             p.line_numbers = ln;
             p.reformat_display();
@@ -450,8 +458,6 @@ pub fn handle_event(
         #[cfg(feature = "search")]
         Command::SetSmartCase(sc) => p.search_state.smart_case = sc,
         Command::SetInputClassifier(clf) => p.input_classifier = clf,
-        #[cfg(feature = "clipboard")]
-        Command::SetClipboardHandler(handler) => p.clipboard_handler = Some(handler),
         Command::AddExitCallback(cb) => p.exit_callbacks.push(cb),
         Command::AddHook(hook, id, cb) => p.hooks.add_callback(hook, id, cb),
         Command::RemoveHook(hook, id) => {
@@ -706,6 +712,120 @@ mod tests {
     }
 
     #[test]
+    fn send_toast_sets_toast_and_prompt() {
+        let mut ps = PagerState::new().unwrap();
+        let mut command_queue = CommandQueue::new_zero();
+
+        handle_event(
+            Command::SendToast("Copied 12 lines".to_string()),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        assert_eq!(ps.toast.as_deref(), Some("Copied 12 lines"));
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawPrompt))
+        );
+    }
+
+    #[test]
+    fn any_user_input_clears_the_toast() {
+        let mut ps = PagerState::new().unwrap();
+        ps.toast = Some("Copied".to_string());
+        ps.format_prompt();
+        let mut command_queue = CommandQueue::new_zero();
+
+        // Any user input, even one that scrolls, acknowledges the toast first
+        handle_event(
+            Command::UserInput(InputEvent::UpdateUpperMark(2)),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(ps.toast, None);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawPrompt))
+        );
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::SetUpperMark(2)))
+        );
+
+        // And an unbound key (Ignore) counts as a user action too
+        ps.toast = Some("Copied".to_string());
+        command_queue = CommandQueue::new_zero();
+        handle_event(
+            Command::UserInput(InputEvent::Ignore),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(ps.toast, None);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawPrompt))
+        );
+    }
+
+    #[test]
+    fn non_user_commands_do_not_clear_the_toast() {
+        let mut ps = PagerState::new().unwrap();
+        ps.toast = Some("Copied".to_string());
+        let mut command_queue = CommandQueue::new_zero();
+
+        handle_event(
+            Command::AppendData(format!("{TEST_STR}\n")),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(ps.toast.as_deref(), Some("Copied"));
+    }
+
+    #[test]
+    fn selection_swaps_the_prompt_to_hint_and_back() {
+        use crate::input::HashedEventRegister;
+        let mut ps = PagerState::new().unwrap();
+        ps.input_classifier = Box::new(HashedEventRegister::default());
+        ps.screen.orig_text = "0123456789\nabcdefghij\n".to_string();
+        ps.reformat_display();
+        ps.selection_hint = Some("Esc to clear".to_string());
+        let mut command_queue = CommandQueue::new_zero();
+
+        // Starting a drag shows the hint
+        handle_event(
+            Command::UserInput(InputEvent::StartSelection { x: 0, y: 0 }),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert!(ps.selection_anchor.is_some());
+        assert!(ps.displayed_prompt.contains("Esc to clear"));
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+
+        // Clearing (copy or Esc) restores the plain prompt
+        handle_event(
+            Command::UserInput(InputEvent::ClearSelection),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(ps.selection_anchor, None);
+        assert!(!ps.displayed_prompt.contains("Esc to clear"));
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+        assert_eq!(ps.selection, None);
+    }
+
+    #[test]
     fn show_help() {
         let mut ps = PagerState::new().unwrap();
         ps.screen.orig_text = "original text\n".to_string();
@@ -903,8 +1023,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "clipboard")]
-    fn copy_selection_clears_selection_and_redraws() {
+    fn clear_selection_clears_and_redraws() {
         let mut ps = PagerState::new().unwrap();
         ps.selection = Some(Selection {
             absolute_row: 0,
@@ -913,7 +1032,7 @@ mod tests {
         let mut command_queue = CommandQueue::new_zero();
 
         handle_event(
-            Command::UserInput(InputEvent::CopySelection),
+            Command::UserInput(InputEvent::ClearSelection),
             &mut ps,
             &mut command_queue,
             &Arc::new(AtomicBool::new(false)),
@@ -925,35 +1044,6 @@ mod tests {
             command_queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
         );
-    }
-
-    #[test]
-    #[cfg(feature = "clipboard")]
-    fn copy_selection_uses_clipboard_handler() {
-        let mut ps = PagerState::new().unwrap();
-        ps.screen.line_wrapping = false;
-        ps.screen.orig_text = "hello world\n".to_string();
-        ps.reformat_display();
-        ps.selection_anchor = ps.selection_from_coordinates(0, 0);
-        ps.selection = ps.selection_from_coordinates(10, 0);
-
-        let copied = Arc::new(std::sync::Mutex::new(None::<String>));
-        let copied_handler = copied.clone();
-        ps.clipboard_handler = Some(Box::new(move |text| {
-            *copied_handler.lock().unwrap() = Some(text.to_string());
-        }));
-
-        let mut command_queue = CommandQueue::new_zero();
-        handle_event(
-            Command::UserInput(InputEvent::CopySelection),
-            &mut ps,
-            &mut command_queue,
-            &Arc::new(AtomicBool::new(false)),
-        );
-
-        assert_eq!(copied.lock().unwrap().as_deref(), Some("hello world"));
-        assert_eq!(ps.selection, None);
-        assert_eq!(ps.selection_anchor, None);
     }
 
     #[test]

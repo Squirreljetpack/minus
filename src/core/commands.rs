@@ -12,9 +12,6 @@ use crate::{
     minus_core::utils::display::AppendStyle,
 };
 
-#[cfg(feature = "clipboard")]
-use crate::state::ClipboardHandler;
-
 #[cfg(feature = "search")]
 use crate::search::SearchOpts;
 
@@ -50,6 +47,8 @@ pub enum Command {
 
     // Prompt related
     SendMessage(String),
+    SendToast(String),
+    SetSelectionHint(String),
     ShowPrompt(bool),
     SetPrompt(String),
 
@@ -62,8 +61,6 @@ pub enum Command {
     // Configuration options
     SetExitStrategy(ExitStrategy),
     SetInputClassifier(Box<dyn InputClassifier + Send + Sync + 'static>),
-    #[cfg(feature = "clipboard")]
-    SetClipboardHandler(ClipboardHandler),
     AddExitCallback(Box<dyn FnMut() + Send + Sync + 'static>),
     AddHook(Hook, u64, HookCallback),
     RemoveHook(Hook, u64),
@@ -83,7 +80,9 @@ impl PartialEq for Command {
             (Self::SetData(d1), Self::SetData(d2))
             | (Self::AppendData(d1), Self::AppendData(d2))
             | (Self::SetPrompt(d1), Self::SetPrompt(d2))
-            | (Self::SendMessage(d1), Self::SendMessage(d2)) => d1 == d2,
+            | (Self::SendMessage(d1), Self::SendMessage(d2))
+            | (Self::SendToast(d1), Self::SendToast(d2))
+            | (Self::SetSelectionHint(d1), Self::SetSelectionHint(d2)) => d1 == d2,
             (Self::LineWrapping(d1), Self::LineWrapping(d2)) => d1 == d2,
             (Self::SetLineNumbers(d1), Self::SetLineNumbers(d2)) => d1 == d2,
             (Self::ShowPrompt(d1), Self::ShowPrompt(d2)) => d1 == d2,
@@ -94,8 +93,6 @@ impl PartialEq for Command {
             | (Self::AddExitCallback(_), Self::AddExitCallback(_))
             | (Self::AddHook(..), Self::AddHook(..))
             | (Self::SetOutputSink(_), Self::SetOutputSink(_)) => true,
-            #[cfg(feature = "clipboard")]
-            (Self::SetClipboardHandler(_), Self::SetClipboardHandler(_)) => true,
             (Self::RemoveHook(h1, id1), Self::RemoveHook(h2, id2)) => h1 == h2 && id1 == id2,
             #[cfg(feature = "search")]
             (Self::IncrementalSearchCondition(_), Self::IncrementalSearchCondition(_)) => true,
@@ -120,12 +117,12 @@ impl Debug for Command {
             Self::GoToLineWhenReady(line) => write!(f, "GoToLineWhenReady({line})"),
             Self::SetPrompt(text) => write!(f, "SetPrompt({text:?})"),
             Self::SendMessage(text) => write!(f, "SendMessage({text:?})"),
+            Self::SendToast(text) => write!(f, "SendToast({text:?})"),
+            Self::SetSelectionHint(text) => write!(f, "SetSelectionHint({text:?})"),
             Self::SetLineNumbers(ln) => write!(f, "SetLineNumbers({ln:?})"),
             Self::LineWrapping(lw) => write!(f, "LineWrapping({lw:?})"),
             Self::SetExitStrategy(es) => write!(f, "SetExitStrategy({es:?})"),
             Self::SetInputClassifier(_) => write!(f, "SetInputClassifier"),
-            #[cfg(feature = "clipboard")]
-            Self::SetClipboardHandler(_) => write!(f, "SetClipboardHandler"),
             Self::ShowPrompt(show) => write!(f, "ShowPrompt({show:?})"),
             #[cfg(feature = "search")]
             Self::IncrementalSearchCondition(_) => write!(f, "IncrementalSearchCondition"),

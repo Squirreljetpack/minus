@@ -8,7 +8,7 @@ use crate::{
     LineNumbers, OutputSink,
     error::{MinusError, TermError},
     help::HelpText,
-    hooks::{Hook, Hooks},
+    hooks::Hooks,
     input::{self, HashedEventRegister},
     minus_core::{
         self, CommandQueue,
@@ -101,10 +101,6 @@ pub struct Selection {
 ///
 /// Various fields are made public so that their values can be accessed while implementing the
 /// trait.
-#[cfg(feature = "clipboard")]
-#[cfg_attr(docsrs, cfg(feature = "clipboard"))]
-pub type ClipboardHandler = Box<dyn Fn(&str) + Send + Sync + 'static>;
-
 #[derive(Clone, Debug)]
 pub(crate) struct HelpState {
     pub(crate) screen: Screen,
@@ -122,6 +118,17 @@ pub struct PagerState {
     /// The first element contains the actual message, while the second element tells
     /// whether the message has changed since the last display.
     pub message: Option<String>,
+    /// Transient toast shown in the prompt area, above [`PagerState::message`].
+    ///
+    /// Dispatched through [`Pager::send_toast`](crate::pager::Pager::send_toast) and cleared
+    /// by the very next user input.
+    pub toast: Option<String>,
+    /// Hint swapped in for the prompt while a selection is active.
+    ///
+    /// Configured by the host application through
+    /// [`Pager::set_selection_hint`](crate::pager::Pager::set_selection_hint);
+    /// the pager itself shows and hides it as selections start and end.
+    pub selection_hint: Option<String>,
     /// The upper bound of scrolling.
     ///
     /// This is useful for keeping track of the range of lines which are currently being displayed on
@@ -160,14 +167,14 @@ pub struct PagerState {
     pub search_state: SearchState,
     pub screen: Screen,
     pub selection: Option<Selection>,
+    /// The end the selection was anchored at when the drag began. Compared
+    /// against [`PagerState::selection`] it tells a zero-length (plain
+    /// click) selection from a real one.
+    pub selection_anchor: Option<Selection>,
     /// The prompt displayed at the bottom wrapped to available terminal width
     pub(crate) prompt: String,
     /// The input classifier to be called when a input is detected
     pub(crate) input_classifier: Box<dyn input::InputClassifier + Sync + Send>,
-    /// Callback that writes selected text to the clipboard when set; without
-    /// it, `CopySelection` creates its own `arboard::Clipboard` handle.
-    #[cfg(feature = "clipboard")]
-    pub(crate) clipboard_handler: Option<ClipboardHandler>,
     /// Functions to run when the pager quits
     pub(crate) exit_callbacks: Vec<Box<dyn FnMut() + Send + Sync + 'static>>,
     /// Callbacks for hooks
@@ -188,7 +195,6 @@ pub struct PagerState {
     /// Logical line requested before the content could fill a page below it.
     /// See [`go_to_line_when_ready`](crate::pager::Pager::go_to_line_when_ready).
     pub(crate) pending_go_to_line: Option<usize>,
-    pub(crate) selection_anchor: Option<Selection>,
     /// Saved state while help screen is active.
     pub(crate) help_state: Option<HelpState>,
     /// The output sink configured for the pager.
@@ -234,11 +240,11 @@ impl PagerState {
             running: &minus_core::RUNMODE,
             left_mark: 0,
             input_classifier: Box::<HashedEventRegister<RandomState>>::default(),
-            #[cfg(feature = "clipboard")]
-            clipboard_handler: None,
             exit_callbacks: Vec::with_capacity(5),
             hooks: Hooks::new(),
             message: None,
+            toast: None,
+            selection_hint: None,
             screen: Screen::default(),
             selection: None,
             displayed_prompt: String::new(),
@@ -261,8 +267,11 @@ impl PagerState {
             output_sink,
         };
 
+        // Kill the process on exit in real runs; under test the hook would
+        // abort the entire test binary mid-suite, so only run it for real.
+        #[cfg(not(test))]
         state.hooks.add_callback(
-            Hook::PostPagerExit,
+            crate::hooks::Hook::PostPagerExit,
             1,
             Box::new(|_| {
                 std::process::exit(0);
@@ -340,6 +349,8 @@ impl PagerState {
         const SEARCH_SPEC: &str = "\x1b[30;44m";
         const INPUT_SPEC: &str = "\x1b[30;43m";
         const MSG_SPEC: &str = "\x1b[30;1;41m";
+        const TOAST_SPEC: &str = "\x1b[30;1;45m";
+        const SEL_HINT_SPEC: &str = "\x1b[40;97m";
         const RESET: &str = "\x1b[0m";
         const FOLLOW_MODE_SPEC: &str = "\x1b[1m";
 
@@ -367,8 +378,22 @@ impl PagerState {
             prefix_str.push(' ');
         }
 
-        // And lastly, the string that contains the prompt or msg
-        let prompt_str = self.message.as_ref().unwrap_or(&self.prompt);
+        // While a selection is active, swap the prompt for the
+        // application-configured hint, if any
+        let selection_hint = if self.selection.is_some() || self.selection_anchor.is_some() {
+            self.selection_hint.as_ref()
+        } else {
+            None
+        };
+
+        // And lastly, the string that contains the prompt or msg or toast
+        // or the active-selection hint
+        let prompt_str = self
+            .toast
+            .as_ref()
+            .or(selection_hint)
+            .or(self.message.as_ref())
+            .unwrap_or(&self.prompt);
 
         #[cfg(feature = "search")]
         let search_len = search_str.len();
@@ -396,8 +421,12 @@ impl PagerState {
             prompt_str
         };
 
-        // push the prompt/msg
-        if self.message.is_some() {
+        // push the prompt/msg/toast/selection hint
+        if self.toast.is_some() {
+            format_string.push_str(TOAST_SPEC);
+        } else if selection_hint.is_some() {
+            format_string.push_str(SEL_HINT_SPEC);
+        } else if self.message.is_some() {
             format_string.push_str(MSG_SPEC);
         } else {
             format_string.push_str(PROMPT_SPEC);
@@ -463,6 +492,7 @@ impl PagerState {
         self.line_numbers = LineNumbers::Disabled;
         self.prompt = prompt;
         self.message = None;
+        self.toast = None;
         self.help_state = Some(saved);
         self.reformat_display();
     }
@@ -477,6 +507,7 @@ impl PagerState {
             self.follow_output = saved.follow_output;
             self.line_numbers = saved.line_numbers;
             self.message = None;
+            self.toast = None;
             self.reformat_display();
         }
     }
@@ -529,7 +560,16 @@ impl PagerState {
         self.selection_anchor = None;
     }
 
-    pub(crate) fn extract_selection(&self) -> Option<String> {
+    /// Extract the currently selected text, with ANSI escape sequences
+    /// stripped.
+    ///
+    /// This is the read half of mouse/key selections: register a key or
+    /// mouse binding that calls it and delivers the text to your clipboard
+    /// (see the [input module](crate::input) for the recipe), then end the
+    /// binding with [`InputEvent::ClearSelection`]. There is no built-in
+    /// copy action: the pager has no clipboard implementation of its own.
+    #[must_use]
+    pub fn extract_selection(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
         let lines = self.screen.orig_text.lines().collect::<Vec<_>>();
         let start_line = self.lines_to_row_map.row_to_line(start.absolute_row)?;
@@ -958,5 +998,73 @@ mod tests {
         ps.format_prompt();
         assert!(ps.displayed_prompt.contains(&long_msg[..17]));
         assert!(ps.displayed_prompt.contains("[F]"));
+    }
+
+    #[test]
+    fn toast_shown_above_message_and_prompt() {
+        let mut ps = PagerState::new().unwrap();
+        ps.prompt = "my prompt".to_string();
+
+        // A toast covers both the message and the prompt
+        ps.message = Some("sticky message".to_string());
+        ps.toast = Some("toast".to_string());
+        ps.format_prompt();
+        assert!(ps.displayed_prompt.contains("toast"));
+        assert!(!ps.displayed_prompt.contains("sticky message"));
+        assert!(!ps.displayed_prompt.contains("my prompt"));
+
+        // Once the toast is acknowledged the message re-emerges
+        ps.toast = None;
+        ps.format_prompt();
+        assert!(ps.displayed_prompt.contains("sticky message"));
+
+        // And without a message the plain prompt is back
+        ps.message = None;
+        ps.format_prompt();
+        assert!(ps.displayed_prompt.contains("my prompt"));
+    }
+
+    #[test]
+    fn set_selection_hint_swaps_the_prompt_while_selections_are_active() {
+        use crate::minus_core::commands::Command;
+        use crate::minus_core::{CommandQueue, ev_handler::handle_event};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let mut ps = PagerState::new().unwrap();
+        ps.prompt = "my prompt".to_string();
+
+        // Configure the hint through the command (configure-time path)
+        handle_event(
+            Command::SetSelectionHint("Esc to clear".to_string()),
+            &mut ps,
+            &mut CommandQueue::new_zero(),
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(ps.selection_hint.as_deref(), Some("Esc to clear"));
+
+        // Without an active selection the plain prompt stays
+        ps.format_prompt();
+        assert!(ps.displayed_prompt.contains("my prompt"));
+
+        // A selection swaps the bar to the hint
+        ps.selection_anchor = Some(Selection {
+            absolute_row: 0,
+            col: 0,
+        });
+        ps.selection = Some(Selection {
+            absolute_row: 0,
+            col: 4,
+        });
+        ps.format_prompt();
+        assert!(ps.displayed_prompt.contains("Esc to clear"));
+        assert!(!ps.displayed_prompt.contains("my prompt"));
+        // The default style keeps the hint unmuted and unbolded
+        assert!(ps.displayed_prompt.contains("\x1b[40;97m"));
+        assert!(!ps.displayed_prompt.contains("\x1b[1;"));
+
+        // Clearing restores the plain prompt
+        ps.clear_selection();
+        ps.format_prompt();
+        assert!(!ps.displayed_prompt.contains("Esc to clear"));
     }
 }
