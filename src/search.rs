@@ -50,13 +50,12 @@
 //! pager.set_incremental_search_condition(Box::new(|_| true)).unwrap();
 //! ```
 
-#![allow(unused_imports)]
 use crate::minus_core::utils::{LinesRowMap, display, term};
 use crate::screen::Screen;
 use crate::{LineNumbers, PagerState};
-use crate::{error::MinusError, input::HashedEventRegister, input::InputEvent, minus_core::utils, screen};
+use crate::{error::MinusError, input::InputEvent, minus_core::utils, screen};
 use crossterm::{
-    cursor::{self, MoveTo},
+    cursor,
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     style::Attribute,
     terminal::{Clear, ClearType},
@@ -71,8 +70,7 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
-
-use std::collections::hash_map::RandomState;
+use unicode_width::UnicodeWidthStr;
 
 static INVERT: LazyLock<String> = LazyLock::new(|| Attribute::Reverse.to_string());
 static NORMAL: LazyLock<String> = LazyLock::new(|| Attribute::NoReverse.to_string());
@@ -120,12 +118,14 @@ pub struct SearchOpts<'a> {
     pub string: String,
     /// Status of the input prompt. See [`InputStatus`]
     pub input_status: InputStatus,
-    /// Specifies the terminal column number that the cursor on at the prompt site.
-    /// It can range between 1 and `string.len() + 1`
+    /// Specifies the terminal column the cursor is at on the prompt line.
+    ///
+    /// This is a 1-based display column, so it can be larger than
+    /// `string.len() + 1` when the query contains wide characters.
     pub cursor_position: u16,
     /// Direction of search. See [`SearchMode`].
     pub search_mode: SearchMode,
-    /// Column numbers where each new word start
+    /// Display columns where each new word starts
     pub word_index: Vec<u16>,
     /// Search character, either `/` or `?` depending on [`SearchMode`]
     pub search_char: char,
@@ -137,16 +137,16 @@ pub struct SearchOpts<'a> {
     pub incremental_search_options: Option<IncrementalSearchOpts<'a>>,
     /// Whether smart case search is enabled
     pub smart_case: bool,
-    compiled_regex: Option<Regex>,
-    /// Upper mark corresponding to the current incremental search preview
-    pub preview_upper_mark: Option<usize>,
 }
 
 /// Options to control incremental search
 pub struct IncrementalSearchOpts<'a> {
     /// Current status of line numbering
     pub line_numbers: LineNumbers,
-    /// Value of [`PagerState::upper_mark`] before starting of search prompt
+    /// Upper mark the current preview is anchored at.
+    ///
+    /// This starts at the viewport where the search prompt was opened and is
+    /// updated when the user scrolls manually while the prompt is active.
     pub initial_upper_mark: usize,
     /// Reference to [`PagerState::screen`]
     pub screen: &'a Screen,
@@ -180,37 +180,6 @@ impl IncrementalSearchOpts<'_> {
     }
 }
 
-#[allow(clippy::fallible_impl_from)]
-impl<'a> From<&'a PagerState> for SearchOpts<'a> {
-    fn from(ps: &'a PagerState) -> Self {
-        let search_char = if ps.search_state.search_mode == SearchMode::Forward {
-            '/'
-        } else if ps.search_state.search_mode == SearchMode::Reverse {
-            '?'
-        } else {
-            unreachable!();
-        };
-
-        let incremental_search_options = IncrementalSearchOpts::from(ps);
-
-        Self {
-            ev: None,
-            string: String::with_capacity(200),
-            input_status: InputStatus::Active,
-            cursor_position: 1,
-            word_index: Vec::with_capacity(200),
-            search_char,
-            rows: ps.rows.try_into().unwrap(),
-            cols: ps.cols.try_into().unwrap(),
-            incremental_search_options: Some(incremental_search_options),
-            smart_case: ps.search_state.smart_case,
-            compiled_regex: None,
-            search_mode: ps.search_state.search_mode,
-            preview_upper_mark: None,
-        }
-    }
-}
-
 /// Status of the search prompt
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub enum InputStatus {
@@ -231,26 +200,197 @@ impl InputStatus {
     }
 }
 
-/// Return type of [`fetch_input`]
-pub(crate) struct FetchInputResult {
-    /// Original search query
-    pub(crate) string: String,
-    /// Cached pre-compiled [`Regex`] if available
+/// Query confirmed by the search prompt.
+pub(crate) struct ConfirmedSearch {
+    pub(crate) query: String,
     pub(crate) compiled_regex: Option<Regex>,
-    /// Smart case setting at the time of search confirmation
     pub(crate) smart_case: bool,
 }
 
-impl FetchInputResult {
-    /// Create an empty `FetchInputResult` with string set to empty string and
-    /// `incremental_search_cache` and `compiled_regex` set to `None`.
-    const fn new_empty() -> Self {
+/// How the search prompt was closed.
+pub(crate) enum SearchOutcome {
+    Cancelled,
+    Confirmed(ConfirmedSearch),
+}
+
+/// Editable state of the search prompt.
+///
+/// The cursor is stored as a byte offset so that it is always on a character
+/// boundary. Display columns are derived from it when writing to the terminal
+/// or when exposing a [`SearchOpts`] view to an incremental-search condition.
+pub(crate) struct SearchInput {
+    string: String,
+    /// Byte offset of the cursor in [`SearchInput::string`].
+    cursor: usize,
+    /// Byte offsets where the word tokens of the query start.
+    word_starts: Vec<usize>,
+    status: InputStatus,
+    smart_case: bool,
+    compiled_regex: Option<Regex>,
+    search_mode: SearchMode,
+    rows: usize,
+    cols: usize,
+}
+
+impl SearchInput {
+    fn new(ps: &PagerState) -> Self {
         Self {
-            string: String::new(),
+            string: String::with_capacity(200),
+            cursor: 0,
+            word_starts: Vec::with_capacity(200),
+            status: InputStatus::Active,
+            smart_case: ps.search_state.smart_case,
             compiled_regex: None,
-            smart_case: false,
+            search_mode: ps.search_state.search_mode,
+            rows: ps.rows,
+            cols: ps.cols,
         }
     }
+
+    const fn search_char(&self) -> char {
+        match self.search_mode {
+            SearchMode::Forward | SearchMode::Unknown => '/',
+            SearchMode::Reverse => '?',
+        }
+    }
+
+    /// 1-based display column of `self.cursor`.
+    fn cursor_column(&self) -> u16 {
+        column_of(&self.string[..self.cursor])
+    }
+
+    fn prev_boundary(&self) -> Option<usize> {
+        self.string[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map(|(idx, _)| idx)
+    }
+
+    fn next_boundary(&self) -> Option<usize> {
+        self.string[self.cursor..]
+            .chars()
+            .next()
+            .map(|c| self.cursor + c.len_utf8())
+    }
+
+    fn rebuild_words(&mut self) {
+        self.word_starts = WORD.find_iter(&self.string).map(|m| m.start()).collect();
+    }
+
+    fn rebuild_regex(&mut self) {
+        self.compiled_regex = compile_regex(&self.string, self.smart_case);
+    }
+
+    fn insert_char(&mut self, c: char) {
+        self.string.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        self.rebuild_words();
+        self.rebuild_regex();
+    }
+
+    /// Remove the character before the cursor. Returns whether the query changed.
+    fn backspace(&mut self) -> bool {
+        let Some(prev) = self.prev_boundary() else {
+            return false;
+        };
+        self.string.remove(prev);
+        self.cursor = prev;
+        self.rebuild_words();
+        self.rebuild_regex();
+        true
+    }
+
+    /// Remove the character under the cursor. Returns whether the query changed.
+    fn delete(&mut self) -> bool {
+        if self.cursor >= self.string.len() {
+            return false;
+        }
+        self.string.remove(self.cursor);
+        self.rebuild_words();
+        self.rebuild_regex();
+        true
+    }
+
+    fn move_left(&mut self) {
+        if let Some(prev) = self.prev_boundary() {
+            self.cursor = prev;
+        }
+    }
+
+    fn move_right(&mut self) {
+        if let Some(next) = self.next_boundary() {
+            self.cursor = next;
+        }
+    }
+
+    fn move_word_left(&mut self) {
+        self.cursor = self
+            .word_starts
+            .iter()
+            .copied()
+            .rfind(|&start| start < self.cursor)
+            .unwrap_or(0);
+    }
+
+    fn move_word_right(&mut self) {
+        self.cursor = self
+            .word_starts
+            .iter()
+            .copied()
+            .find(|&start| start > self.cursor)
+            .unwrap_or(self.string.len());
+    }
+
+    const fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    const fn move_end(&mut self) {
+        self.cursor = self.string.len();
+    }
+
+    const fn set_dimensions(&mut self, rows: usize, cols: usize) {
+        self.rows = rows;
+        self.cols = cols;
+    }
+
+    /// Build the public view handed to incremental-search conditions.
+    fn to_opts<'a>(
+        &self,
+        ev: Option<Event>,
+        incremental_search_options: Option<IncrementalSearchOpts<'a>>,
+    ) -> SearchOpts<'a> {
+        SearchOpts {
+            ev,
+            string: self.string.clone(),
+            input_status: self.status.clone(),
+            cursor_position: self.cursor_column(),
+            search_mode: self.search_mode,
+            word_index: self
+                .word_starts
+                .iter()
+                .map(|&start| column_of(&self.string[..start]))
+                .collect(),
+            search_char: self.search_char(),
+            rows: u16::try_from(self.rows).unwrap_or(u16::MAX),
+            cols: u16::try_from(self.cols).unwrap_or(u16::MAX),
+            incremental_search_options,
+            smart_case: self.smart_case,
+        }
+    }
+
+    fn into_confirmed(self) -> ConfirmedSearch {
+        ConfirmedSearch {
+            query: self.string,
+            compiled_regex: self.compiled_regex,
+            smart_case: self.smart_case,
+        }
+    }
+}
+
+/// 1-based terminal display column for `text`.
+fn column_of(text: &str) -> u16 {
+    u16::try_from(UnicodeWidthStr::width(text).saturating_add(1)).unwrap_or(u16::MAX)
 }
 
 pub(crate) fn compile_regex(query: &str, smart_case: bool) -> Option<Regex> {
@@ -369,8 +509,7 @@ fn incremental_preview<'a>(
     // near the EOF, it might not fill up completely and show blank lines on the display.
     // We fix this by filling visible_lines by as many rows such that a pageful of data can be
     // displayed.
-    let mut clamped_upper_mark = None;
-    if let Some(um) = upper_mark
+    let clamped_upper_mark = if let Some(um) = upper_mark
         && visible_lines.len() < iso.writable_rows
     {
         let start = iso
@@ -389,8 +528,10 @@ fn incremental_preview<'a>(
                 .map(Into::into),
         );
         visible_lines.rotate_left(shift);
-        clamped_upper_mark = Some(start);
-    }
+        Some(start)
+    } else {
+        None
+    };
 
     if upper_mark.is_none() {
         for (line_idx, line) in iso
@@ -423,504 +564,423 @@ fn incremental_preview<'a>(
     }
 }
 
-/// Runs the incremental search
+/// Runs the incremental search.
 ///
-/// It will return if `Ok(SomeIncrementalSearchCache)` if there was a successful run of incremental
-/// search otherwise it will return `Ok(None)`.
+/// Returns the upper mark of the previewed match, or `None` when no preview
+/// was drawn (invalid regex, condition declined, or no match).
 ///
 /// # Errors
-/// This function will returns a `Err(MinusError)` if any operation on the terminal failed to
-/// execute.
+/// Returns an error if writing to the terminal fails.
 fn run_incremental_search<F, O>(
     out: &mut O,
-    so: &mut SearchOpts<'_>,
+    input: &SearchInput,
+    iso: IncrementalSearchOpts<'_>,
+    ev: Option<Event>,
     incremental_search_condition: F,
-) -> crate::Result<()>
+) -> crate::Result<Option<usize>>
 where
     O: Write,
     F: Fn(&SearchOpts<'_>) -> bool,
 {
-    let Some(iso) = so.incremental_search_options.as_ref() else {
-        return Ok(());
-    };
-    let screen = iso.screen;
-    let line_numbers = iso.line_numbers;
-    let initial_upper_mark = iso.initial_upper_mark;
-    let initial_left_mark = iso.initial_left_mark;
-
-    // Check if we can continue forward with incremental search
-    let should_proceed = so.compiled_regex.is_some() && incremental_search_condition(so);
+    let opts = input.to_opts(ev, Some(iso));
+    let should_proceed = input.compiled_regex.is_some() && incremental_search_condition(&opts);
+    let iso = opts
+        .incremental_search_options
+        .as_ref()
+        .expect("incremental search options are always set");
 
     // **Screen resetting**:
-    // This is an important bit when running incremental search.It reset the terminal screen to
-    // display the lines from the same location and in the same way as before the search even
-    // started. Basically print it exactly how it looked before pressing `/` or `?`,
-    let reset_screen = |out: &mut O, so: &SearchOpts<'_>| -> crate::Result {
+    // Restore the viewport the preview is anchored at, exactly as it looked
+    // before the search prompt opened or before the last manual scroll.
+    let reset_screen = |out: &mut O| -> crate::Result {
         display::write_text_checked(
             out,
-            &screen.formatted_lines,
-            initial_upper_mark,
-            so.rows.into(),
-            so.cols.into(),
-            screen.line_wrapping,
-            initial_left_mark,
-            line_numbers,
-            screen.line_count(),
+            &iso.screen.formatted_lines,
+            iso.initial_upper_mark,
+            input.rows,
+            input.cols,
+            iso.screen.line_wrapping,
+            iso.initial_left_mark,
+            iso.line_numbers,
+            iso.screen.line_count(),
         )?;
         Ok(())
     };
 
-    // If the query prior to the current one had a successful incremental search run and now the
-    // current query isn't a valid regex or the incremental search condition has returned false
-    // then
     if !should_proceed {
-        so.preview_upper_mark = None;
-        reset_screen(out, so)?;
-        return Ok(());
+        reset_screen(out)?;
+        return Ok(None);
     }
 
-    let query = so.compiled_regex.as_ref().unwrap();
-
+    let query = input
+        .compiled_regex
+        .as_ref()
+        .expect("checked above that the regex is valid");
     let Some((preview_upper_mark, visible_lines)) = incremental_preview(iso, query) else {
-        so.preview_upper_mark = None;
-        reset_screen(out, so)?;
-        return Ok(());
+        reset_screen(out)?;
+        return Ok(None);
     };
-
-    so.preview_upper_mark = Some(preview_upper_mark);
 
     // Draw the incrementally searched lines from upper mark
     display::write_text_checked(
         out,
         &visible_lines,
         0,
-        so.rows.into(),
-        so.cols.into(),
+        input.rows,
+        input.cols,
         iso.screen.line_wrapping,
         iso.initial_left_mark,
         iso.line_numbers,
         iso.screen.line_count(),
     )?;
 
+    Ok(Some(preview_upper_mark))
+}
+
+/// What a key press did to the search prompt state.
+enum KeyOutcome {
+    /// The key has no meaning in the search prompt.
+    Ignored,
+    /// The cursor moved but the query and the viewport are unchanged.
+    CursorMoved,
+    /// The query changed; the payload is the previewed upper mark, if any.
+    Preview(Option<usize>),
+    Cancelled,
+    Confirmed,
+}
+
+fn write_search_prompt(out: &mut impl Write, input: &SearchInput) -> crate::Result {
+    let rows = u16::try_from(input.rows).unwrap_or(u16::MAX);
+    term::move_cursor(out, 0, rows, false)?;
+    write!(
+        out,
+        "\r{}{}{}",
+        Clear(ClearType::CurrentLine),
+        input.search_char(),
+        input.string
+    )?;
+    term::move_cursor(out, input.cursor_column(), rows, false)?;
+    out.flush()?;
     Ok(())
 }
 
-/// Respond to keyboard events
+/// Respond to a key event in the search prompt.
 ///
-/// This souuld be called exactly once for each event by [`fetch_input`]
+/// The viewport is only moved when the query changes. Cursor movement leaves
+/// the preview and any manual scrolling untouched.
 #[allow(clippy::too_many_lines)]
 fn handle_key_press<O, F>(
     out: &mut O,
-    so: &mut SearchOpts<'_>,
+    input: &mut SearchInput,
+    ps: &PagerState,
+    ev: &Event,
+    anchor_upper_mark: usize,
     incremental_search_condition: F,
-) -> crate::Result
+) -> crate::Result<KeyOutcome>
 where
     O: Write,
     F: Fn(&SearchOpts<'_>) -> bool,
 {
-    // Bounds between which our cursor can move
-    const FIRST_AVAILABLE_COLUMN: u16 = 1;
-    let last_available_column: u16 = so.string.len().saturating_add(1).try_into().unwrap();
-
-    // If no event is present, abort
-    if so.ev.is_none() {
-        return Ok(());
+    if matches!(ev, Event::Key(KeyEvent { kind, .. }) if *kind != KeyEventKind::Press) {
+        return Ok(KeyOutcome::Ignored);
     }
 
-    let populate_word_index = |so: &mut SearchOpts<'_>| {
-        so.word_index = WORD
-            .find_iter(&so.string)
-            .map(|c| c.start().saturating_add(1).try_into().unwrap())
-            .collect::<Vec<u16>>();
+    let refresh_display = |out: &mut O, input: &mut SearchInput| -> crate::Result<Option<usize>> {
+        input.rebuild_regex();
+        let mut iso = IncrementalSearchOpts::from(ps);
+        iso.initial_upper_mark = anchor_upper_mark;
+        let preview = run_incremental_search(
+            out,
+            input,
+            iso,
+            Some(ev.clone()),
+            &incremental_search_condition,
+        )?;
+        write_search_prompt(out, input)?;
+        Ok(preview)
     };
 
-    let refresh_display = |out: &mut O, so: &mut SearchOpts<'_>| -> Result<(), MinusError> {
-        // Cache the compiled regex if the regex is valid
-        so.compiled_regex = compile_regex(&so.string, so.smart_case);
-
-        run_incremental_search(out, so, incremental_search_condition)?;
-
-        // Update prompt
-        term::move_cursor(out, 0, so.rows, false)?;
-        write!(
+    let move_cursor = |out: &mut O, input: &SearchInput| -> crate::Result {
+        term::move_cursor(
             out,
-            "\r{}{}{}",
-            Clear(ClearType::CurrentLine),
-            so.search_char,
-            so.string,
+            input.cursor_column(),
+            u16::try_from(input.rows).unwrap_or(u16::MAX),
+            true,
         )?;
         Ok(())
     };
-    match so.ev.as_ref().unwrap() {
-        Event::Key(KeyEvent { kind, .. }) if *kind != KeyEventKind::Press => (),
-        // If Esc is pressed, cancel the search and also make sure that the search query is
-        // cleared
+
+    match ev {
         Event::Key(KeyEvent {
             code: KeyCode::Esc,
             modifiers: KeyModifiers::NONE,
             ..
         }) => {
-            so.string.clear();
-            so.input_status = InputStatus::Cancelled;
-        }
-        Event::Key(KeyEvent {
-            code: KeyCode::Backspace,
-            modifiers: KeyModifiers::NONE,
-            ..
-        }) => {
-            // On backspace, remove the last character just before the cursor from the so.string
-            // But if we are at very first character, do nothing.
-            if so.cursor_position == FIRST_AVAILABLE_COLUMN {
-                return Ok(());
-            }
-            so.cursor_position = so.cursor_position.saturating_sub(1);
-            so.string
-                .remove(so.cursor_position.saturating_sub(1).into());
-            populate_word_index(so);
-            // Update the line
-            refresh_display(out, so)?;
-            term::move_cursor(out, so.cursor_position, so.rows, false)?;
-            out.flush()?;
-        }
-        Event::Key(KeyEvent {
-            code: KeyCode::Delete,
-            modifiers: KeyModifiers::NONE,
-            ..
-        }) => {
-            // On delete, remove the character under the cursor from the so.string
-            // But if we are at the column right after the last character, do nothing.
-            if so.cursor_position >= last_available_column {
-                return Ok(());
-            }
-            so.cursor_position = so.cursor_position.saturating_sub(1);
-            so.string
-                .remove(<u16 as Into<usize>>::into(so.cursor_position));
-            populate_word_index(so);
-            so.cursor_position = so.cursor_position.saturating_add(1);
-            // Update the line
-            refresh_display(out, so)?;
-            term::move_cursor(out, so.cursor_position, so.rows, false)?;
-            out.flush()?;
+            input.status = InputStatus::Cancelled;
+            Ok(KeyOutcome::Cancelled)
         }
         Event::Key(KeyEvent {
             code: KeyCode::Enter,
             modifiers: KeyModifiers::NONE,
             ..
         }) => {
-            so.input_status = InputStatus::Confirmed;
+            input.status = InputStatus::Confirmed;
+            Ok(KeyOutcome::Confirmed)
+        }
+        Event::Key(KeyEvent {
+            code: KeyCode::Backspace,
+            modifiers: KeyModifiers::NONE,
+            ..
+        }) => {
+            if input.backspace() {
+                Ok(KeyOutcome::Preview(refresh_display(out, input)?))
+            } else {
+                Ok(KeyOutcome::CursorMoved)
+            }
+        }
+        Event::Key(KeyEvent {
+            code: KeyCode::Delete,
+            modifiers: KeyModifiers::NONE,
+            ..
+        }) => {
+            if input.delete() {
+                Ok(KeyOutcome::Preview(refresh_display(out, input)?))
+            } else {
+                Ok(KeyOutcome::CursorMoved)
+            }
         }
         Event::Key(KeyEvent {
             code: KeyCode::Left,
             modifiers: KeyModifiers::NONE,
             ..
         }) => {
-            if so.cursor_position == FIRST_AVAILABLE_COLUMN {
-                return Ok(());
-            }
-            so.cursor_position = so.cursor_position.saturating_sub(1);
-            term::move_cursor(out, so.cursor_position, so.rows, true)?;
+            input.move_left();
+            move_cursor(out, input)?;
+            Ok(KeyOutcome::CursorMoved)
         }
         Event::Key(KeyEvent {
             code: KeyCode::Left,
             modifiers: KeyModifiers::CONTROL,
             ..
         }) => {
-            // Find the column number where a word starts which is exactly before the current
-            // cursor position
-            // If we can't find any such column, jump to the very first available column
-            so.cursor_position = *so
-                .word_index
-                .iter()
-                .rfind(|c| c < &&so.cursor_position)
-                .unwrap_or(&FIRST_AVAILABLE_COLUMN);
-            term::move_cursor(out, so.cursor_position, so.rows, true)?;
+            input.move_word_left();
+            move_cursor(out, input)?;
+            Ok(KeyOutcome::CursorMoved)
         }
         Event::Key(KeyEvent {
             code: KeyCode::Right,
             modifiers: KeyModifiers::NONE,
             ..
         }) => {
-            if so.cursor_position >= last_available_column {
-                return Ok(());
-            }
-            so.cursor_position = so.cursor_position.saturating_add(1);
-            term::move_cursor(out, so.cursor_position, so.rows, true)?;
+            input.move_right();
+            move_cursor(out, input)?;
+            Ok(KeyOutcome::CursorMoved)
         }
         Event::Key(KeyEvent {
             code: KeyCode::Right,
             modifiers: KeyModifiers::CONTROL,
             ..
         }) => {
-            // Find the column number where a word starts which is exactly after the current
-            // cursor position
-            // If we can't find any such column, jump to the very last available column
-            so.cursor_position = *so
-                .word_index
-                .iter()
-                .find(|c| c > &&so.cursor_position)
-                .unwrap_or(&last_available_column);
-            term::move_cursor(out, so.cursor_position, so.rows, true)?;
+            input.move_word_right();
+            move_cursor(out, input)?;
+            Ok(KeyOutcome::CursorMoved)
         }
         Event::Key(KeyEvent {
             code: KeyCode::Home,
             modifiers: KeyModifiers::NONE,
             ..
         }) => {
-            so.cursor_position = 1;
-            term::move_cursor(out, 1, so.rows, true)?;
+            input.move_home();
+            move_cursor(out, input)?;
+            Ok(KeyOutcome::CursorMoved)
         }
         Event::Key(KeyEvent {
             code: KeyCode::End,
             modifiers: KeyModifiers::NONE,
             ..
         }) => {
-            so.cursor_position = so.string.len().saturating_add(1).try_into().unwrap();
-            term::move_cursor(out, so.cursor_position, so.rows, true)?;
+            input.move_end();
+            move_cursor(out, input)?;
+            Ok(KeyOutcome::CursorMoved)
         }
         Event::Key(KeyEvent {
             code: KeyCode::Char('i'),
             modifiers: KeyModifiers::ALT,
             ..
         }) => {
-            so.smart_case = !so.smart_case;
-            populate_word_index(so);
-            refresh_display(out, so)?;
-            term::move_cursor(out, so.cursor_position, so.rows, false)?;
-            out.flush()?;
+            input.smart_case = !input.smart_case;
+            Ok(KeyOutcome::Preview(refresh_display(out, input)?))
         }
         Event::Key(KeyEvent {
             code: KeyCode::Char(c),
             modifiers: KeyModifiers::NONE | KeyModifiers::SHIFT,
             ..
         }) => {
-            // For any character key, without a modifier (or with Shift), insert it into so.string before
-            // current cursor position and update the line
-            so.string
-                .insert(so.cursor_position.saturating_sub(1).into(), *c);
-            populate_word_index(so);
-            refresh_display(out, so)?;
-            so.cursor_position = so.cursor_position.saturating_add(1);
-            term::move_cursor(out, so.cursor_position, so.rows, false)?;
-            out.flush()?;
+            input.insert_char(*c);
+            Ok(KeyOutcome::Preview(refresh_display(out, input)?))
         }
-        _ => return Ok(()),
+        _ => Ok(KeyOutcome::Ignored),
     }
-    Ok(())
 }
 
-fn redraw_search_screen(
-    out: &mut impl std::io::Write,
-    ps: &mut PagerState,
-    so: &SearchOpts<'_>,
-) -> crate::Result {
-    term::move_cursor(out, 0, 0, false)?;
-    crossterm::queue!(out, Clear(ClearType::All))?;
-    display::write_from_pagerstate(out, ps)?;
-    term::move_cursor(out, 0, so.rows, false)?;
-    write!(
-        out,
-        "{}{}{}",
-        Clear(ClearType::CurrentLine),
-        so.search_char,
-        so.string
-    )?;
-    term::move_cursor(out, so.cursor_position, so.rows, false)?;
-    out.flush()?;
-    Ok(())
-}
-
-/// Fetch the search query
+/// Redraw the document while the search prompt is open.
 ///
-/// The function will change the prompt to `/` for Forward search or `?` for Reverse search.
-/// Next it fetches and handles all events from the terminal screen until [`SearchOpts::input_status`] isn't
-/// set to either [`InputStatus::Cancelled`] or [`InputStatus::Confirmed`] by pressing `Esc` or
-/// `Enter` respectively.
-/// Finally we return
-#[cfg(feature = "search")]
+/// Re-runs the incremental preview from `anchor_upper_mark` so search
+/// highlighting survives scrolling and resizing. Falls back to a plain
+/// viewport draw when no preview is available.
+fn redraw_search_screen<O>(
+    out: &mut O,
+    ps: &mut PagerState,
+    input: &SearchInput,
+    anchor_upper_mark: usize,
+) -> crate::Result<Option<usize>>
+where
+    O: Write,
+{
+    let mut iso = IncrementalSearchOpts::from(&*ps);
+    iso.initial_upper_mark = anchor_upper_mark;
+    let preview = run_incremental_search(
+        out,
+        input,
+        iso,
+        None,
+        &ps.search_state.incremental_search_condition,
+    )?;
+    if preview.is_some() {
+        write_search_prompt(out, input)?;
+    } else {
+        let prompt = format!("{}{}", input.search_char(), input.string);
+        display::draw_full_with_prompt(out, ps, Some((&prompt, input.cursor_column())))?;
+    }
+    Ok(preview)
+}
+
+/// Fetch the search query.
+///
+/// The prompt shows `/` for a forward search and `?` for a reverse search.
+/// Events are read directly from the terminal until the user confirms with
+/// `Enter` or cancels with `Esc`. While the prompt is open, mouse selection and
+/// wheel/drag scrolling are applied to the pager; when the user scrolls
+/// manually, subsequent incremental previews are anchored at the new viewport.
+///
+/// # Errors
+/// Returns an error if reading from the terminal or drawing to it fails.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn fetch_input(
     out: &mut impl std::io::Write,
     ps: &mut PagerState,
-) -> Result<FetchInputResult, MinusError> {
-    // Set the search character to show at column 0
-    let search_char = if ps.search_state.search_mode == SearchMode::Forward {
-        '/'
-    } else {
-        '?'
-    };
-
-    // Initial setup
-    // - Place the cursor at the beginning of prompt line
-    // - Clear the prompt
-    // - Write the search character and
-    // - Show the cursor
+) -> Result<SearchOutcome, MinusError> {
     let initial_upper_mark = ps.upper_mark;
+    let mut anchor_upper_mark = initial_upper_mark;
+    let mut input = SearchInput::new(ps);
+
+    // Initial setup: clear the prompt line, show the search character and
+    // reveal the cursor at the start of the query.
     term::move_cursor(out, 0, ps.rows.try_into().unwrap(), false)?;
     write!(
         out,
         "{}{}{}",
         Clear(ClearType::CurrentLine),
-        search_char,
+        input.search_char(),
         cursor::Show
     )?;
     out.flush()?;
 
-    let mut search_opts: SearchOpts<'static> = SearchOpts {
-        ev: None,
-        string: String::with_capacity(200),
-        input_status: InputStatus::Active,
-        cursor_position: 1,
-        word_index: Vec::with_capacity(200),
-        search_char,
-        rows: ps.rows.try_into().unwrap(),
-        cols: ps.cols.try_into().unwrap(),
-        incremental_search_options: None,
-        smart_case: ps.search_state.smart_case,
-        compiled_regex: None,
-        search_mode: ps.search_state.search_mode,
-        preview_upper_mark: None,
-    };
-
-    // Fetch events from the terminal and handle them
     loop {
-        if event::poll(Duration::from_millis(100)).map_err(|e| MinusError::HandleEvent(e.into()))? {
-            let ev = event::read().map_err(|e| MinusError::HandleEvent(e.into()))?;
-            match ev {
-                Event::Mouse(me) => {
-                    let input = ps.input_classifier.classify_input(Event::Mouse(me), ps);
-                    if let Some(input_event) = input {
-                        let mut should_redraw = false;
-                        match input_event {
-                            InputEvent::StartSelection { x, y } => {
-                                if let Some(selection) = ps.selection_from_coordinates(x, y) {
-                                    ps.selection_anchor = Some(selection);
-                                    ps.selection = Some(selection);
-                                    should_redraw = true;
-                                }
-                            }
-                            InputEvent::UpdateSelection { x, y } => {
-                                if ps.selection_anchor.is_some() {
-                                    let writable_rows = ps.rows.saturating_sub(1);
-                                    if writable_rows > 0 {
-                                        let row_count = ps.screen.formatted_lines_count();
-                                        let max_upper_mark = row_count.saturating_sub(writable_rows);
-                                        let mut selection_y = usize::from(y);
-
-                                        if y == 0 {
-                                            let next = ps.upper_mark.saturating_sub(1);
-                                            if next != ps.upper_mark {
-                                                ps.upper_mark = next;
-                                                should_redraw = true;
-                                            }
-                                            selection_y = 0;
-                                        } else if selection_y >= writable_rows {
-                                            let next = ps.upper_mark.saturating_add(1).min(max_upper_mark);
-                                            if next != ps.upper_mark {
-                                                ps.upper_mark = next;
-                                                should_redraw = true;
-                                            }
-                                            selection_y = writable_rows.saturating_sub(1);
-                                        }
-
-                                        #[allow(clippy::cast_possible_truncation)]
-                                        if let Some(selection) = ps.selection_from_coordinates(x, selection_y as u16)
-                                            && ps.selection != Some(selection)
-                                        {
-                                            ps.selection = Some(selection);
-                                            should_redraw = true;
-                                        }
-                                    }
-                                }
-                            }
-                            InputEvent::ClearSelection => {
-                                if ps.selection.is_some() || ps.selection_anchor.is_some() {
-                                    ps.clear_selection();
-                                    should_redraw = true;
-                                }
-                            }
-                            InputEvent::UpdateUpperMark(mark) => {
-                                if ps.upper_mark != mark {
-                                    ps.upper_mark = mark;
-                                    should_redraw = true;
-                                }
-                            }
-                            _ => {}
+        if !event::poll(Duration::from_millis(100))
+            .map_err(|e| MinusError::HandleEvent(e.into()))?
+        {
+            continue;
+        }
+        let ev = event::read().map_err(|e| MinusError::HandleEvent(e.into()))?;
+        match ev {
+            Event::Mouse(me) => {
+                let Some(input_event) = ps.input_classifier.classify_input(Event::Mouse(me), ps)
+                else {
+                    continue;
+                };
+                let changed = match input_event {
+                    InputEvent::StartSelection { x, y } => ps.begin_selection(x, y),
+                    InputEvent::UpdateSelection { x, y } => {
+                        let changed = ps.drag_selection(x, y);
+                        if changed {
+                            anchor_upper_mark = ps.upper_mark;
                         }
-                        if should_redraw {
-                            redraw_search_screen(out, ps, &search_opts)?;
+                        changed
+                    }
+                    InputEvent::ClearSelection => ps.clear_selection_if_any(),
+                    InputEvent::UpdateUpperMark(mark) => {
+                        let mark = mark.min(ps.last_page_upper_mark());
+                        if mark == ps.upper_mark {
+                            false
+                        } else {
+                            ps.pending_go_to_line = None;
+                            ps.upper_mark = mark;
+                            anchor_upper_mark = mark;
+                            true
                         }
                     }
+                    // The search prompt only honors selection and scrolling;
+                    // other classifier results are not applicable while typing.
+                    _ => false,
+                };
+                if changed {
+                    let preview = redraw_search_screen(out, ps, &input, anchor_upper_mark)?;
+                    ps.upper_mark = preview.unwrap_or(anchor_upper_mark);
                 }
-                Event::Key(KeyEvent {
-                    code: KeyCode::Esc,
-                    modifiers: KeyModifiers::NONE,
-                    ..
-                }) if ps.selection.is_some() || ps.selection_anchor.is_some() => {
-                    ps.clear_selection();
-                    redraw_search_screen(out, ps, &search_opts)?;
+            }
+            Event::Key(KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+                ..
+            }) if ps.selection.is_some() || ps.selection_anchor.is_some() => {
+                if ps.clear_selection_if_any() {
+                    let preview = redraw_search_screen(out, ps, &input, anchor_upper_mark)?;
+                    ps.upper_mark = preview.unwrap_or(anchor_upper_mark);
                 }
-                _ => {
-                    let mut iso = IncrementalSearchOpts::from(&*ps);
-                    iso.initial_upper_mark = initial_upper_mark;
-                    let mut so = SearchOpts {
-                        ev: Some(ev),
-                        string: std::mem::take(&mut search_opts.string),
-                        input_status: search_opts.input_status,
-                        cursor_position: search_opts.cursor_position,
-                        word_index: std::mem::take(&mut search_opts.word_index),
-                        search_char: search_opts.search_char,
-                        rows: search_opts.rows,
-                        cols: search_opts.cols,
-                        incremental_search_options: Some(iso),
-                        smart_case: search_opts.smart_case,
-                        compiled_regex: search_opts.compiled_regex.take(),
-                        search_mode: search_opts.search_mode,
-                        preview_upper_mark: search_opts.preview_upper_mark,
-                    };
-                    handle_key_press(
-                        out,
-                        &mut so,
-                        &ps.search_state.incremental_search_condition,
-                    )?;
-                    search_opts.string = so.string;
-                    search_opts.input_status = so.input_status;
-                    search_opts.cursor_position = so.cursor_position;
-                    search_opts.word_index = so.word_index;
-                    search_opts.smart_case = so.smart_case;
-                    search_opts.compiled_regex = so.compiled_regex;
-                    search_opts.preview_upper_mark = so.preview_upper_mark;
-
-                    if let Some(um) = search_opts.preview_upper_mark {
-                        ps.upper_mark = um;
-                    } else {
+            }
+            Event::Resize(cols, rows) => {
+                ps.cols = usize::from(cols);
+                ps.rows = usize::from(rows);
+                input.set_dimensions(ps.rows, ps.cols);
+                ps.reformat_display();
+                let preview = redraw_search_screen(out, ps, &input, anchor_upper_mark)?;
+                ps.upper_mark = preview.unwrap_or(anchor_upper_mark);
+            }
+            ev => {
+                let outcome = handle_key_press(
+                    out,
+                    &mut input,
+                    ps,
+                    &ev,
+                    anchor_upper_mark,
+                    &ps.search_state.incremental_search_condition,
+                )?;
+                match outcome {
+                    KeyOutcome::Ignored | KeyOutcome::CursorMoved => {}
+                    KeyOutcome::Preview(mark) => {
+                        ps.upper_mark = mark.unwrap_or(anchor_upper_mark);
+                    }
+                    KeyOutcome::Cancelled => {
                         ps.upper_mark = initial_upper_mark;
+                        break;
                     }
+                    KeyOutcome::Confirmed => break,
                 }
             }
         }
-        if search_opts.input_status.done() {
-            break;
-        }
     }
-    if search_opts.input_status == InputStatus::Cancelled {
-        ps.upper_mark = initial_upper_mark;
-    }
+
     // Teardown: almost opposite of setup
     term::move_cursor(out, 0, ps.rows.try_into().unwrap(), false)?;
     write!(out, "{}{}", Clear(ClearType::CurrentLine), cursor::Hide)?;
     out.flush()?;
 
-    let fetch_input_result = match search_opts.input_status {
-        InputStatus::Active => unreachable!(),
-        InputStatus::Cancelled => FetchInputResult::new_empty(),
-        // When the query is confirmed, return the actual query along with everything that is valid
-        // in the cache
-        InputStatus::Confirmed => FetchInputResult {
-            string: search_opts.string,
-            compiled_regex: search_opts.compiled_regex,
-            smart_case: search_opts.smart_case,
-        },
-    };
-    Ok(fetch_input_result)
+    Ok(match input.status {
+        InputStatus::Active => unreachable!("search prompt exited without a final status"),
+        InputStatus::Cancelled => SearchOutcome::Cancelled,
+        InputStatus::Confirmed => SearchOutcome::Confirmed(input.into_confirmed()),
+    })
 }
 
 pub(crate) fn highlight_matches_args<'a, 'b>(
@@ -1115,38 +1175,25 @@ pub(crate) fn next_nth_match(
 mod tests {
     mod input_handling {
         use crate::{
-            SearchMode,
-            search::{InputStatus, SearchOpts, handle_key_press},
+            PagerState, SearchMode,
+            search::{InputStatus, SearchInput, handle_key_press},
         };
-        use crossterm::{
-            cursor::MoveTo,
-            event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers},
-            terminal::{Clear, ClearType},
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
         };
-        use std::{convert::TryInto, io::Write};
 
-        fn new_search_opts(sm: SearchMode) -> SearchOpts<'static> {
-            let search_char = match sm {
-                SearchMode::Forward => '/',
-                SearchMode::Reverse => '?',
-                SearchMode::Unknown => unreachable!(),
-            };
+        fn test_pager_state() -> PagerState {
+            let mut ps = PagerState::new().unwrap();
+            ps.rows = 25;
+            ps.cols = 100;
+            ps
+        }
 
-            SearchOpts {
-                ev: None,
-                string: String::with_capacity(200),
-                input_status: InputStatus::Active,
-                cursor_position: 1,
-                word_index: Vec::with_capacity(200),
-                search_char,
-                rows: 25,
-                cols: 100,
-                incremental_search_options: None,
-                smart_case: false,
-                compiled_regex: None,
-                search_mode: sm,
-                preview_upper_mark: None,
-            }
+        fn new_search_input(sm: SearchMode) -> (PagerState, SearchInput) {
+            let ps = test_pager_state();
+            let mut input = SearchInput::new(&ps);
+            input.search_mode = sm;
+            (ps, input)
         }
 
         const fn make_event_from_keycode(kc: KeyCode) -> Event {
@@ -1158,271 +1205,261 @@ mod tests {
             })
         }
 
-        fn pretest_setup_forward_search() -> (SearchOpts<'static>, Vec<u8>, u16, &'static str) {
-            const QUERY_STRING: &str = "this is@complex-text_search?query"; // length = 33
-            #[allow(clippy::cast_possible_truncation)]
-            let last_movable_column: u16 = (QUERY_STRING.len() as u16) + 1; // 34
-
-            let mut search_opts = new_search_opts(SearchMode::Forward);
-            let mut out = Vec::with_capacity(1500);
-
-            for c in QUERY_STRING.chars() {
-                search_opts.ev = Some(make_event_from_keycode(KeyCode::Char(c)));
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            }
-            assert_eq!(search_opts.cursor_position, last_movable_column);
-            (search_opts, out, last_movable_column, QUERY_STRING)
+        const fn make_modified_event(kc: KeyCode, modifiers: KeyModifiers) -> Event {
+            Event::Key(KeyEvent {
+                code: kc,
+                kind: KeyEventKind::Press,
+                modifiers,
+                state: KeyEventState::NONE,
+            })
         }
 
-        #[test]
-        fn input_sequential_text() {
-            let mut search_opts = new_search_opts(SearchMode::Forward);
-            let mut out = Vec::with_capacity(1500);
-            for (i, c) in "text search matches".chars().enumerate() {
-                search_opts.ev = Some(make_event_from_keycode(KeyCode::Char(c)));
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-                assert_eq!(search_opts.input_status, InputStatus::Active);
-                assert_eq!(search_opts.cursor_position as usize, i + 2);
-            }
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Enter));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.word_index, vec![1, 5, 6, 12, 13]);
-            assert_eq!(&search_opts.string, "text search matches");
-            assert_eq!(search_opts.input_status, InputStatus::Confirmed);
+        fn press(input: &mut SearchInput, ps: &PagerState, ev: Event) {
+            let mut out = Vec::new();
+            handle_key_press(&mut out, input, ps, &ev, ps.upper_mark, |_| false).unwrap();
         }
 
-        #[test]
-        fn input_complex_sequential_text() {
-            let mut search_opts = new_search_opts(SearchMode::Forward);
-            let mut out = Vec::with_capacity(1500);
-            for (i, c) in "this is@complex-text_search?query".chars().enumerate() {
-                search_opts.ev = Some(make_event_from_keycode(KeyCode::Char(c)));
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-                assert_eq!(search_opts.input_status, InputStatus::Active);
-                assert_eq!(search_opts.cursor_position as usize, i + 2);
-            }
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Enter));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.word_index, vec![1, 5, 6, 8, 9, 16, 17, 28, 29]);
-            assert_eq!(&search_opts.string, "this is@complex-text_search?query");
-            assert_eq!(search_opts.input_status, InputStatus::Confirmed);
-        }
-
-        #[test]
-        fn input_uppercase_and_shifted_text() {
-            let mut search_opts = new_search_opts(SearchMode::Forward);
-            let mut out = Vec::with_capacity(1500);
-            for (i, c) in "Hello World".chars().enumerate() {
+        fn type_str(input: &mut SearchInput, ps: &PagerState, text: &str) {
+            for c in text.chars() {
                 let modifiers = if c.is_uppercase() {
                     KeyModifiers::SHIFT
                 } else {
                     KeyModifiers::NONE
                 };
-                search_opts.ev = Some(Event::Key(KeyEvent {
-                    code: KeyCode::Char(c),
-                    kind: KeyEventKind::Press,
-                    modifiers,
-                    state: KeyEventState::NONE,
-                }));
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-                assert_eq!(search_opts.input_status, InputStatus::Active);
-                assert_eq!(search_opts.cursor_position as usize, i + 2);
+                press(input, ps, make_modified_event(KeyCode::Char(c), modifiers));
             }
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Enter));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(&search_opts.string, "Hello World");
-            assert_eq!(search_opts.input_status, InputStatus::Confirmed);
+        }
+
+        #[test]
+        fn input_sequential_text() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            let text = "text search matches";
+            for (i, c) in text.chars().enumerate() {
+                press(
+                    &mut input,
+                    &ps,
+                    make_modified_event(KeyCode::Char(c), KeyModifiers::NONE),
+                );
+                assert_eq!(input.status, InputStatus::Active);
+                assert_eq!(usize::from(input.cursor_column()), i + 2);
+            }
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Enter));
+            assert_eq!(input.to_opts(None, None).word_index, vec![1, 5, 6, 12, 13]);
+            assert_eq!(input.string, text);
+            assert_eq!(input.status, InputStatus::Confirmed);
+        }
+
+        #[test]
+        fn input_complex_sequential_text() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            let text = "this is@complex-text_search?query";
+            type_str(&mut input, &ps, text);
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Enter));
+            assert_eq!(
+                input.to_opts(None, None).word_index,
+                vec![1, 5, 6, 8, 9, 16, 17, 28, 29]
+            );
+            assert_eq!(input.string, text);
+            assert_eq!(input.status, InputStatus::Confirmed);
+        }
+
+        #[test]
+        fn input_uppercase_and_shifted_text() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            for (i, c) in "Hello World".chars().enumerate() {
+                press(
+                    &mut input,
+                    &ps,
+                    make_modified_event(
+                        KeyCode::Char(c),
+                        if c.is_uppercase() {
+                            KeyModifiers::SHIFT
+                        } else {
+                            KeyModifiers::NONE
+                        },
+                    ),
+                );
+                assert_eq!(input.status, InputStatus::Active);
+                assert_eq!(usize::from(input.cursor_column()), i + 2);
+            }
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Enter));
+            assert_eq!(input.string, "Hello World");
+            assert_eq!(input.status, InputStatus::Confirmed);
         }
 
         #[test]
         fn home_end_keys() {
-            // Setup
-            let (mut search_opts, mut out, last_movable_column, _) = pretest_setup_forward_search();
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "this is@complex-text_search?query");
+            let last_movable_column = input.cursor_column();
 
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Home));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.cursor_position as usize, 1);
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Home));
+            assert_eq!(input.cursor_column(), 1);
 
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::End));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.cursor_position, last_movable_column);
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::End));
+            assert_eq!(input.cursor_column(), last_movable_column);
         }
 
         #[test]
         fn basic_left_arrow_movement() {
-            const FIRST_MOVABLE_COLUMN: u16 = 1;
-            let (mut search_opts, mut out, last_movable_column, _) = pretest_setup_forward_search();
-            let query_string_length = last_movable_column - 1;
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "this is@complex-text_search?query");
+            let query_length = input.string.len();
+            let last_movable_column = input.cursor_column();
 
-            // We are currently at the very next column to the last char
-
-            // Check functionality of left arrow key
-            // Pressing left arrow moves the cursor towards the beginning of string until it
-            // reaches the first char after which pressing it further would not have any effect
-            for i in (FIRST_MOVABLE_COLUMN..=query_string_length).rev() {
-                search_opts.ev = Some(make_event_from_keycode(KeyCode::Left));
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-                assert_eq!(search_opts.cursor_position, i);
+            for i in (1..=query_length).rev() {
+                press(&mut input, &ps, make_event_from_keycode(KeyCode::Left));
+                assert_eq!(usize::from(input.cursor_column()), i);
             }
-            // Pressing Left arrow any more will not make any effect
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Left));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.cursor_position, FIRST_MOVABLE_COLUMN);
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Left));
+            assert_eq!(input.cursor_column(), 1);
+            assert_eq!(last_movable_column, 34);
         }
 
         #[test]
         fn basic_right_arrow_movement() {
-            // Setup
-            let (mut search_opts, mut out, last_movable_column, _) = pretest_setup_forward_search();
-            // Go to the 1st char
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Home));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "this is@complex-text_search?query");
+            let last_movable_column = input.cursor_column();
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Home));
 
-            // Check functionality of right arrow key
-            // Pressing right arrow moves the cursor towards the end of string until it
-            // reaches the very next column to the last char after which pressing it further would not have any effect
             for i in 2..=last_movable_column {
-                search_opts.ev = Some(make_event_from_keycode(KeyCode::Right));
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-                assert_eq!(search_opts.cursor_position, i);
+                press(&mut input, &ps, make_event_from_keycode(KeyCode::Right));
+                assert_eq!(input.cursor_column(), i);
             }
-            // Pressing right arrow any more will not make any effect
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Right));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.cursor_position, last_movable_column);
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Right));
+            assert_eq!(input.cursor_column(), last_movable_column);
         }
 
         #[test]
         fn right_jump_by_word() {
-            const JUMP_COLUMNS: [u16; 10] = [1, 5, 6, 8, 9, 16, 17, 28, 29, LAST_MOVABLE_COLUMN];
-            // Setup
-            let (mut search_opts, mut out, _last_movable_column, _) =
-                pretest_setup_forward_search();
-            // LAST_MOVABLE_COLUMN = _last_movable_column = 34
-            #[allow(clippy::items_after_statements)]
-            const LAST_MOVABLE_COLUMN: u16 = 34;
+            const JUMP_COLUMNS: [u16; 10] = [1, 5, 6, 8, 9, 16, 17, 28, 29, 34];
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "this is@complex-text_search?query");
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Home));
 
-            // Go to the 1st char
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Home));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-
-            let ev = Event::Key(KeyEvent {
-                code: KeyCode::Right,
-                kind: KeyEventKind::Press,
-                modifiers: KeyModifiers::CONTROL,
-                state: KeyEventState::NONE,
-            });
-
-            // Jump right word by word
+            let ev = make_modified_event(KeyCode::Right, KeyModifiers::CONTROL);
             for i in &JUMP_COLUMNS[1..] {
-                search_opts.ev = Some(ev.clone());
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-                assert_eq!(search_opts.cursor_position, *i);
+                press(&mut input, &ps, ev.clone());
+                assert_eq!(input.cursor_column(), *i);
             }
-            // Pressing ctrl+right will not do anything any keep the cursor at the very next column
-            // to the last char
-            search_opts.ev = Some(ev);
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.cursor_position, LAST_MOVABLE_COLUMN);
+            press(&mut input, &ps, ev);
+            assert_eq!(input.cursor_column(), JUMP_COLUMNS[9]);
         }
 
         #[test]
         fn left_jump_by_word() {
-            const JUMP_COLUMNS: [u16; 10] = [1, 5, 6, 8, 9, 16, 17, 28, 29, LAST_MOVABLE_COLUMN];
-            // Setup
-            let (mut search_opts, mut out, _last_movable_column, _) =
-                pretest_setup_forward_search();
-            // LAST_MOVABLE_COLUMN = _last_movable_column = 34
-            #[allow(clippy::items_after_statements)]
-            const LAST_MOVABLE_COLUMN: u16 = 34;
+            const JUMP_COLUMNS: [u16; 10] = [1, 5, 6, 8, 9, 16, 17, 28, 29, 34];
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "this is@complex-text_search?query");
 
-            // We are currently at the very next column to the last char
-            let ev = Event::Key(KeyEvent {
-                code: KeyCode::Left,
-                kind: KeyEventKind::Press,
-                modifiers: KeyModifiers::CONTROL,
-                state: KeyEventState::NONE,
-            });
-
-            // Jump right word by word
-            for i in (JUMP_COLUMNS[..(JUMP_COLUMNS.len() - 1)]).iter().rev() {
-                search_opts.ev = Some(ev.clone());
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-                assert_eq!(search_opts.cursor_position, *i);
+            let ev = make_modified_event(KeyCode::Left, KeyModifiers::CONTROL);
+            for i in JUMP_COLUMNS[..(JUMP_COLUMNS.len() - 1)].iter().rev() {
+                press(&mut input, &ps, ev.clone());
+                assert_eq!(input.cursor_column(), *i);
             }
-            // Pressing ctrl+left will not do anything and keep the cursor at the very first column
-            search_opts.ev = Some(ev);
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.cursor_position, JUMP_COLUMNS[0]);
+            press(&mut input, &ps, ev);
+            assert_eq!(input.cursor_column(), JUMP_COLUMNS[0]);
         }
 
         #[test]
-        fn esc_key() {
-            let (mut search_opts, mut out, _, _) = pretest_setup_forward_search();
-
-            search_opts.ev = Some(make_event_from_keycode(KeyCode::Esc));
-            handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            assert_eq!(search_opts.input_status, InputStatus::Cancelled);
+        fn esc_key_cancels() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "query");
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Esc));
+            assert_eq!(input.status, InputStatus::Cancelled);
         }
 
         #[test]
-        fn forward_sequential_text_input_screen_data() {
-            let (search_opts, out, _last_movable_column, query_string) =
-                pretest_setup_forward_search();
+        fn unicode_input_stays_on_char_boundaries() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "é界🙂");
 
-            let mut result_out = Vec::with_capacity(1500);
+            // Cursor columns use display width: é = 1, 界 = 2, 🙂 = 2.
+            assert_eq!(input.string, "é界🙂");
+            assert_eq!(input.cursor, input.string.len());
+            assert_eq!(input.cursor_column(), 6);
+            assert_eq!(input.to_opts(None, None).word_index, vec![1, 4]);
 
-            // Try to recreate the behaviour of handle_key_press when new char is entered
-            let mut string = String::with_capacity(query_string.len());
-            let mut cursor_position: u16 = 1;
-            for c in query_string.chars() {
-                string.push(c);
-                cursor_position = cursor_position.saturating_add(1);
-                write!(
-                    result_out,
-                    "{move_to_prompt}\r{clear_line}/{string}{move_to_position}",
-                    move_to_prompt = MoveTo(0, search_opts.rows),
-                    clear_line = Clear(ClearType::CurrentLine),
-                    move_to_position = MoveTo(cursor_position, search_opts.rows),
-                )
-                .unwrap();
-            }
-            assert_eq!(out, result_out);
+            // Backspace removes the whole emoji, not a byte.
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Backspace));
+            assert_eq!(input.string, "é界");
+            assert_eq!(input.cursor, input.string.len());
+
+            // Moving and deleting operate on character boundaries.
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Left));
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Delete));
+            assert_eq!(input.string, "é");
         }
 
         #[test]
-        fn backward_sequential_text_input_screen_data() {
-            const QUERY_STRING: &str = "this is@complex-text_search?query"; // length = 33
-            #[allow(clippy::cast_possible_truncation)]
-            const LAST_MOVABLE_COLUMN: u16 = (QUERY_STRING.len() as u16) + 1; // 34
+        fn combining_marks_do_not_advance_the_cursor_column() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "e\u{301}");
+            assert_eq!(input.string, "e\u{301}");
+            assert_eq!(input.cursor_column(), 2);
+            assert_eq!(input.to_opts(None, None).word_index, vec![1]);
 
-            let mut search_opts = new_search_opts(SearchMode::Reverse);
-            let mut out = Vec::with_capacity(1500);
+            press(&mut input, &ps, make_event_from_keycode(KeyCode::Backspace));
+            assert_eq!(input.string, "e");
+        }
 
-            for c in QUERY_STRING.chars() {
-                search_opts.ev = Some(make_event_from_keycode(KeyCode::Char(c)));
-                handle_key_press(&mut out, &mut search_opts, |_| false).unwrap();
-            }
-            assert_eq!(search_opts.cursor_position, LAST_MOVABLE_COLUMN);
+        #[test]
+        fn word_jumps_use_byte_offsets_not_columns() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            type_str(&mut input, &ps, "é界 word");
+            assert_eq!(input.cursor_column(), 9);
+            press(
+                &mut input,
+                &ps,
+                make_modified_event(KeyCode::Left, KeyModifiers::CONTROL),
+            );
+            // Word starts are byte offsets; the column accounts for wide chars.
+            assert_eq!(input.cursor, 6);
+            assert_eq!(input.cursor_column(), 5);
+            press(
+                &mut input,
+                &ps,
+                make_modified_event(KeyCode::Left, KeyModifiers::CONTROL),
+            );
+            assert_eq!(input.cursor, 5);
+            assert_eq!(input.cursor_column(), 4);
+            press(
+                &mut input,
+                &ps,
+                make_modified_event(KeyCode::Left, KeyModifiers::CONTROL),
+            );
+            assert_eq!(input.cursor, 0);
+            assert_eq!(input.cursor_column(), 1);
+        }
 
-            let mut result_out = Vec::with_capacity(1500);
+        #[test]
+        fn smart_case_toggle_is_applied_on_confirmation_only() {
+            let (ps, mut input) = new_search_input(SearchMode::Forward);
+            assert!(!input.smart_case);
+            press(
+                &mut input,
+                &ps,
+                make_modified_event(KeyCode::Char('i'), KeyModifiers::ALT),
+            );
+            assert!(input.smart_case);
+            // The pager-wide setting is untouched until the query is confirmed.
+            assert!(!ps.search_state.smart_case);
+            let confirmed = input.into_confirmed();
+            assert!(confirmed.smart_case);
+        }
 
-            // Try to recreate the behaviour of handle_key_press when new char is entered
-            let mut string = String::with_capacity(QUERY_STRING.len());
-            let mut cursor_position: u16 = 1;
-            for c in QUERY_STRING.chars() {
-                string.push(c);
-                cursor_position = cursor_position.saturating_add(1);
-                write!(
-                    result_out,
-                    "{move_to_prompt}\r{clear_line}?{string}{move_to_position}",
-                    move_to_prompt = MoveTo(0, search_opts.rows),
-                    clear_line = Clear(ClearType::CurrentLine),
-                    move_to_position = MoveTo(cursor_position, search_opts.rows),
-                )
-                .unwrap();
-            }
-            assert_eq!(out, result_out);
+        #[test]
+        fn prompt_output_uses_display_columns() {
+            let (ps, mut input) = new_search_input(SearchMode::Reverse);
+            type_str(&mut input, &ps, "é界");
+            let mut out = Vec::with_capacity(200);
+            crate::search::write_search_prompt(&mut out, &input).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains('?'));
+            assert!(text.contains("é界"));
+            // 1 initial + é(1) + 界(2) => cursor moves to column 4.
+            assert!(text.ends_with(&format!("{}", crossterm::cursor::MoveTo(4, 25))));
         }
     }
 
@@ -1457,17 +1494,59 @@ mod tests {
         ps.screen.orig_text = text;
         ps.reformat_display();
 
-        let mut out = Vec::new();
-        let mut so = super::SearchOpts::from(&ps);
-        so.string = "line 25".to_string();
-        so.compiled_regex = super::compile_regex(&so.string, false);
-        super::run_incremental_search(&mut out, &mut so, |_| true).unwrap();
-        assert_eq!(so.preview_upper_mark, Some(25));
+        let mut input = super::SearchInput::new(&ps);
+        input.string = "line 25".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
 
-        so.string = "nonexistent".to_string();
-        so.compiled_regex = super::compile_regex(&so.string, false);
-        super::run_incremental_search(&mut out, &mut so, |_| true).unwrap();
-        assert_eq!(so.preview_upper_mark, None);
+        let mut out = Vec::new();
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        let mark = super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
+        assert_eq!(mark, Some(25));
+
+        input.string = "nonexistent".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        let mark = super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
+        assert_eq!(mark, None);
+    }
+
+    #[test]
+    fn incremental_preview_follows_the_scroll_anchor() {
+        let mut ps = crate::PagerState::new().unwrap();
+        ps.rows = 10;
+        ps.cols = 80;
+        let text = (0..50).map(|i| format!("line {i}\n")).collect::<String>();
+        ps.screen.orig_text = text;
+        ps.reformat_display();
+
+        let mut input = super::SearchInput::new(&ps);
+        input.string = "line 2".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+
+        let mut out = Vec::new();
+
+        // Anchored near the top, the preview starts at the first match after it.
+        let mut iso = super::IncrementalSearchOpts::from(&ps);
+        iso.initial_upper_mark = 10;
+        let mark = super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
+        assert_eq!(mark, Some(20));
+
+        // Scrolling past the last match wraps around to the top of the document.
+        let mut iso = super::IncrementalSearchOpts::from(&ps);
+        iso.initial_upper_mark = 40;
+        let mark = super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
+        assert_eq!(mark, Some(2));
+
+        // A condition that declines incremental search reports no preview.
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        let mark = super::run_incremental_search(&mut out, &input, iso, None, |_| false).unwrap();
+        assert_eq!(mark, None);
     }
 
     #[test]
@@ -1487,10 +1566,7 @@ mod tests {
 
     #[allow(clippy::trivial_regex)]
     mod highlighting {
-        use std::collections::BTreeSet;
-
-        use crate::PagerState;
-        use crate::search::{INVERT, NORMAL, highlight_line_matches, next_nth_match};
+        use crate::search::{INVERT, NORMAL, highlight_line_matches};
         use crossterm::style::Attribute;
         use regex::Regex;
 

@@ -158,7 +158,7 @@ where
     S: BuildHasher,
 {
     /// Create a new `HashedEventRegister` with the Hasher `s`
-    pub fn new(s: S) -> Self {
+    pub const fn new(s: S) -> Self {
         Self {
             events: HashMap::with_hasher(s),
             help_prompt: None,
@@ -167,9 +167,16 @@ where
 
     /// Set the prompt shown on the pager while the help screen is open.
     ///
-    /// By default, `"HELP"` is displayed.
+    /// By default, `"HELP"` is displayed. A prompt set through
+    /// [`Pager::set_help_prompt`](crate::pager::Pager::set_help_prompt) takes
+    /// precedence over this one.
+    ///
+    /// # Panics
+    /// This function panics if the given text contains newline characters.
     pub fn set_help_prompt(&mut self, text: impl Into<String>) {
-        self.help_prompt = Some(text.into());
+        let text = text.into();
+        assert!(!text.contains('\n'), "Help prompt cannot contain newlines");
+        self.help_prompt = Some(text);
     }
 
     /// Build the help screen contents and prompt from the registered bindings.
@@ -388,7 +395,10 @@ where
         for k in keys {
             let def: EventWrapper =
                 Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
-            assert!(self.events.contains_key(&def) && remap, "");
+            assert!(
+                !self.events.contains_key(&def) || remap,
+                "Keybinding {k:?} is already defined; pass remap=true to override it"
+            );
             self.events.insert(
                 def,
                 EventCallback {
@@ -421,10 +431,11 @@ where
     /// If `keys` is empty, defaults to `&["m-h"]`.
     ///
     /// These bindings are role-tagged: the role makes the table list them as
-    /// `"help"` (unless they carry their own description) and the footer and
-    /// the HELP prompt list both these keys and the ones from
+    /// `"help"` (unless they carry their own description) and the footer hint
+    /// list both these keys and the ones from
     /// [`add_exit_key`](HashedEventRegister::add_exit_key) as the ways back
-    /// to the pager.
+    /// to the pager. The prompt itself stays `"HELP"` unless overridden with
+    /// [`set_help_prompt`](HashedEventRegister::set_help_prompt).
     ///
     /// # Example
     /// ```
@@ -612,7 +623,10 @@ where
         let d = desc.into();
         for k in keys {
             let def = Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
-            assert!(self.events.contains_key(&def) && remap, "");
+            assert!(
+                !self.events.contains_key(&def) || remap,
+                "Keybinding {k:?} is already defined; pass remap=true to override it"
+            );
             self.events.insert(
                 def,
                 EventCallback {
@@ -693,7 +707,10 @@ where
         for k in desc {
             let def: EventWrapper =
                 Event::Mouse(super::definitions::mousedefs::parse_mouse_event(k)).into();
-            assert!(self.events.contains_key(&def) && remap, "");
+            assert!(
+                !self.events.contains_key(&def) || remap,
+                "Mouse binding {k:?} is already defined; pass remap=true to override it"
+            );
             self.events.insert(
                 def,
                 EventCallback {

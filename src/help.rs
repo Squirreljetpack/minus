@@ -10,8 +10,12 @@ pub struct HelpText {
     /// Text of the help screen itself: the key-binding table followed by the
     /// "return to pager" footer hint.
     pub screen: String,
-    /// Text shown on the pager prompt while the help screen is open, e.g.
-    /// `"HELP -- Press Ctrl-c, q or Alt-h to return to pager"`.
+    /// Text shown on the pager prompt while the help screen is open.
+    ///
+    /// Defaults to `"HELP"`; hosts can override it with
+    /// [`HashedEventRegister::set_help_prompt`](crate::input::HashedEventRegister::set_help_prompt)
+    /// or, with higher precedence, with
+    /// [`Pager::set_help_prompt`](crate::pager::Pager::set_help_prompt).
     pub prompt: String,
 }
 

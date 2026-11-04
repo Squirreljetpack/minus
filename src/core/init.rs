@@ -85,11 +85,11 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
     #[allow(unused_mut)]
     let mut ps = crate::state::PagerState::generate_initial_state(&pager.rx)?;
     *super::RUNMODE.lock() = rm;
-    ps.run_hooks(Hook::PrePagerStart);
 
     let output_sink = ps.output_sink.clone();
 
-    // Static mode checks
+    // Static mode checks. These paths print the data without starting the
+    // terminal UI, so the pager lifecycle hooks stay silent as well.
     #[cfg(all(feature = "static_output", not(test)))]
     if *RUNMODE.lock() == RunMode::Static {
         use super::utils::display::write_raw_lines;
@@ -111,6 +111,10 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
             return Ok(());
         }
     }
+
+    // Hooks describe the terminal-UI lifecycle; they start once the static
+    // early-exit paths above have been ruled out.
+    ps.run_hooks(Hook::PrePagerStart);
 
     // Setup terminal, adjust line wraps and get rows
     #[cfg(not(test))]
@@ -233,82 +237,77 @@ fn start_reactor(
     let run_mode = *RUNMODE.lock();
     match run_mode {
         #[cfg(feature = "dynamic_output")]
-        RunMode::Dynamic => loop {
-            if is_exited.load(Ordering::SeqCst) {
-                term::cleanup(&mut *output_sink.lock(), true)?;
-                ps.lock().run_hooks(Hook::PostPagerExit);
-                let mut rm = RUNMODE.lock();
-                *rm = RunMode::Uninitialized;
-                drop(rm);
-                break;
-            }
+        RunMode::Dynamic => run_reactor_loop(
+            rx,
+            ps,
+            output_sink,
+            #[cfg(feature = "search")]
+            input_thread_running,
+            is_exited,
+            &mut command_queue,
+        )?,
+        #[cfg(feature = "static_output")]
+        RunMode::Static => run_reactor_loop(
+            rx,
+            ps,
+            output_sink,
+            #[cfg(feature = "search")]
+            input_thread_running,
+            is_exited,
+            &mut command_queue,
+        )?,
+        RunMode::Uninitialized => panic!(
+            "Static variable RUNMODE set to uninitialized.\
+This is most likely a bug. Please open an issue to the developers"
+        ),
+    }
+    Ok(())
+}
 
-            let next_command = if command_queue.is_empty() {
-                rx.recv()
-            } else {
-                Ok(command_queue.pop_front().unwrap())
-            };
+/// Run the command/IO dispatch loop until the pager exits.
+#[cfg(any(feature = "dynamic_output", feature = "static_output"))]
+fn run_reactor_loop(
+    rx: &Receiver<Command>,
+    ps: &Arc<Mutex<PagerState>>,
+    output_sink: &Arc<Mutex<Box<dyn OutputSink>>>,
+    #[cfg(feature = "search")] input_thread_running: &Arc<(Mutex<bool>, Condvar)>,
+    is_exited: &Arc<AtomicBool>,
+    command_queue: &mut CommandQueue,
+) -> Result<(), MinusError> {
+    loop {
+        if is_exited.load(Ordering::SeqCst) {
+            term::cleanup(&mut *output_sink.lock(), true)?;
+            ps.lock().run_hooks(Hook::PostPagerExit);
+            *RUNMODE.lock() = RunMode::Uninitialized;
+            break;
+        }
 
-            let mut p = ps.lock();
-            if let Ok(Command::Io(ic)) = next_command {
+        let Some(next_command) = command_queue
+            .pop_front()
+            .map_or_else(|| rx.recv().ok(), Some)
+        else {
+            // All senders were dropped; stop waiting for more commands
+            // instead of spinning on a closed channel.
+            is_exited.store(true, Ordering::SeqCst);
+            continue;
+        };
+
+        let mut p = ps.lock();
+        match next_command {
+            Command::Io(ic) => {
                 use crate::minus_core::ev_handler::handle_io_command;
 
                 handle_io_command(
                     ic,
                     &mut *output_sink.lock(),
                     &mut p,
-                    &mut command_queue,
+                    command_queue,
                     #[cfg(feature = "search")]
                     input_thread_running,
                 )?;
-            } else if let Ok(command) = next_command {
-                handle_event(command, &mut p, &mut command_queue, is_exited);
             }
-        },
-        #[cfg(feature = "static_output")]
-        RunMode::Static => {
-            loop {
-                if is_exited.load(Ordering::SeqCst) {
-                    // Cleanup the screen
-                    //
-                    // This is not needed in dynamic paging because this is already handled by handle_event
-                    term::cleanup(&mut *output_sink.lock(), true)?;
-                    ps.lock().run_hooks(Hook::PostPagerExit);
-
-                    let mut rm = RUNMODE.lock();
-                    *rm = RunMode::Uninitialized;
-                    drop(rm);
-
-                    break;
-                }
-                let next_command = if command_queue.is_empty() {
-                    rx.recv()
-                } else {
-                    Ok(command_queue.pop_front().unwrap())
-                };
-
-                let mut p = ps.lock();
-
-                if let Ok(Command::Io(ic)) = next_command {
-                    use crate::minus_core::ev_handler::handle_io_command;
-
-                    handle_io_command(
-                        ic,
-                        &mut *output_sink.lock(),
-                        &mut p,
-                        &mut command_queue,
-                        #[cfg(feature = "search")]
-                        input_thread_running,
-                    )?;
-                } else if let Ok(command) = next_command {
-                    handle_event(command, &mut p, &mut command_queue, is_exited);
-                }
-            }
+            command => handle_event(command, &mut p, command_queue, is_exited),
         }
-        RunMode::Uninitialized => panic!(
-            "Static variable RUNMODE set to uninitialized.\
-This is most likely a bug. Please open an issue to the developers"
-        ),
     }
     Ok(())
 }
@@ -344,6 +343,20 @@ fn event_reader(
             }
 
             let ev = event::read().map_err(|e| MinusError::HandleEvent(e.into()))?;
+
+            // The reactor may have paused input while `event::read` was
+            // blocking. Do not classify an event against the pager state while
+            // the search prompt owns the terminal.
+            #[cfg(feature = "search")]
+            {
+                let (lock, cvar) = (&user_input_active.0, &user_input_active.1);
+                let mut active = lock.lock();
+                if !*active {
+                    cvar.wait_while(&mut active, |pending| !*pending);
+                    continue;
+                }
+            }
+
             let mut guard = ps.lock();
             // Get the events
             let input = guard.input_classifier.classify_input(ev, &guard);

@@ -1,6 +1,5 @@
 //! Contains types that hold run-time information of the pager.
 
-#![allow(dead_code)]
 #[cfg(feature = "search")]
 use crate::search::{SearchMode, SearchOpts, next_nth_match};
 
@@ -111,6 +110,7 @@ pub(crate) struct HelpState {
     pub(crate) screen: Screen,
     pub(crate) upper_mark: usize,
     pub(crate) left_mark: usize,
+    /// Prompt shown while this help screen is open.
     pub(crate) prompt: String,
     pub(crate) follow_output: bool,
     pub(crate) line_numbers: LineNumbers,
@@ -158,7 +158,8 @@ pub struct PagerState {
     /// See [`SearchMode`] for available options
     ///
     /// **WARNING: This item has been deprecated in favour of [`SearchState::search_mode`] availlable
-    /// by the [`PagerState::search_state`] field. Any new code should prefer using it instead of this one.**
+    /// by the [`PagerState::search_state`] field. Any new code should prefer using it instead of this one.
+    /// It is kept in sync for compatibility and will be removed in the next major release.**
     #[cfg(feature = "search")]
     #[cfg_attr(docsrs, cfg(feature = "search"))]
     pub search_mode: SearchMode,
@@ -205,8 +206,13 @@ pub struct PagerState {
     /// Logical line requested before the content could fill a page below it.
     /// See [`go_to_line_when_ready`](crate::pager::Pager::go_to_line_when_ready).
     pub(crate) pending_go_to_line: Option<usize>,
+    /// Whether [`Command::EndOfData`] has been received.
+    ///
+    /// A pending jump can then clamp to the last page even when its target
+    /// line was never loaded.
+    pub(crate) data_ended: bool,
     /// Client-configured prompt shown while help screen is active.
-    pub help_prompt: Option<String>,
+    pub(crate) help_prompt: Option<String>,
     /// Saved state while help screen is active.
     pub(crate) help_state: Option<HelpState>,
     /// The output sink configured for the pager.
@@ -295,6 +301,7 @@ impl PagerState {
             lines_to_row_map: LinesRowMap::new(),
             follow_output: false,
             pending_go_to_line: None,
+            data_ended: false,
             selection_anchor: None,
             help_state: None,
             output_sink,
@@ -370,7 +377,7 @@ impl PagerState {
     }
 
     /// Largest upper mark that still leaves no blank rows below the content.
-    pub(crate) fn last_page_upper_mark(&self) -> usize {
+    pub(crate) const fn last_page_upper_mark(&self) -> usize {
         self.screen
             .formatted_lines_count()
             .saturating_sub(self.rows.saturating_sub(1))
@@ -419,12 +426,15 @@ impl PagerState {
         };
 
         // And lastly, the string that contains the prompt or msg or toast
-        // or the active-selection hint
+        // or the active-selection hint. While help is open its prompt wins
+        // over the normal prompt, but a message or toast still takes
+        // precedence.
         let prompt_str = self
             .toast
             .as_ref()
             .or(selection_hint)
             .or(self.message.as_ref())
+            .or_else(|| self.help_state.as_ref().map(|hs| &hs.prompt))
             .unwrap_or(&self.prompt);
 
         #[cfg(feature = "search")]
@@ -505,11 +515,13 @@ impl PagerState {
             return;
         };
 
+        // The pager-level override wins over the classifier-provided prompt.
+        let prompt = self.help_prompt.clone().unwrap_or(prompt);
         let saved = HelpState {
             screen: std::mem::take(&mut self.screen),
             upper_mark: self.upper_mark,
             left_mark: self.left_mark,
-            prompt: std::mem::take(&mut self.prompt),
+            prompt,
             follow_output: self.follow_output,
             line_numbers: self.line_numbers,
         };
@@ -522,8 +534,6 @@ impl PagerState {
         self.left_mark = 0;
         self.follow_output = false;
         self.line_numbers = LineNumbers::Disabled;
-        let prompt = self.help_prompt.clone().unwrap_or(prompt);
-        self.prompt = prompt;
         self.message = None;
         self.toast = None;
         self.help_state = Some(saved);
@@ -536,13 +546,54 @@ impl PagerState {
             self.screen = saved.screen;
             self.upper_mark = saved.upper_mark;
             self.left_mark = saved.left_mark;
-            self.prompt = saved.prompt;
             self.follow_output = saved.follow_output;
             self.line_numbers = saved.line_numbers;
             self.message = None;
             self.toast = None;
             self.reformat_display();
+            // A jump requested while help was open was deliberately not applied
+            // to the help screen; settle it against the restored document now.
+            if let Some(row) = self.take_ready_pending() {
+                self.upper_mark = row;
+            }
         }
+    }
+
+    /// Row for `line` clamped to the last complete page.
+    ///
+    /// A line that has not been loaded yet resolves to that last page, so end
+    /// of input and out-of-range jumps settle on the bottom of the document.
+    pub(crate) fn line_to_row_clamped(&self, line: usize) -> usize {
+        let last_page = self.last_page_upper_mark();
+        self.lines_to_row_map
+            .get(line)
+            .copied()
+            .unwrap_or(last_page)
+            .min(last_page)
+    }
+
+    /// Take the pending [`Command::GoToLineWhenReady`] target once a full page
+    /// exists below it.
+    ///
+    /// The target is a logical line number; display rows are resolved through
+    /// [`PagerState::lines_to_row_map`], so wrapping and line-number padding do
+    /// not affect the target. While help is open the pending target belongs to
+    /// the saved document and is left untouched.
+    pub(crate) fn take_ready_pending(&mut self) -> Option<usize> {
+        if self.help_state.is_some() {
+            return None;
+        }
+        let line = self.pending_go_to_line?;
+        if self.data_ended {
+            self.pending_go_to_line = None;
+            return Some(self.line_to_row_clamped(line));
+        }
+        let row = *self.lines_to_row_map.get(line)?;
+        if row > self.last_page_upper_mark() {
+            return None;
+        }
+        self.pending_go_to_line = None;
+        Some(row)
     }
 
     pub(crate) fn run_hooks(&mut self, hook: crate::hooks::Hook) {
@@ -591,6 +642,83 @@ impl PagerState {
     pub(crate) const fn clear_selection(&mut self) {
         self.selection = None;
         self.selection_anchor = None;
+    }
+
+    /// Start a mouse selection at the given screen coordinates.
+    ///
+    /// Returns whether anything changed. Used by both the normal event loop
+    /// and the search prompt.
+    pub(crate) fn begin_selection(&mut self, x: u16, y: u16) -> bool {
+        let Some(selection) = self.selection_from_coordinates(x, y) else {
+            return false;
+        };
+        self.selection_anchor = Some(selection);
+        self.selection = Some(selection);
+        self.format_prompt();
+        true
+    }
+
+    /// Extend the active selection to the given screen coordinates.
+    ///
+    /// Dragging past the top or bottom edge scrolls the viewport by one row
+    /// and keeps the selection at the edge. Returns whether a redraw is due.
+    pub(crate) fn drag_selection(&mut self, x: u16, y: u16) -> bool {
+        if self.selection_anchor.is_none() {
+            return false;
+        }
+
+        let writable_rows = self.rows.saturating_sub(1);
+        if writable_rows == 0 {
+            return false;
+        }
+
+        let row_count = self.screen.formatted_lines_count();
+        let max_upper_mark = row_count.saturating_sub(writable_rows);
+        let mut should_redraw = false;
+        let mut selection_y = usize::from(y);
+
+        if y == 0 {
+            let next_upper_mark = self.upper_mark.saturating_sub(1);
+            if next_upper_mark != self.upper_mark {
+                self.pending_go_to_line = None;
+                self.upper_mark = next_upper_mark;
+                should_redraw = true;
+            }
+            selection_y = 0;
+        } else if selection_y >= writable_rows {
+            let next_upper_mark = self.upper_mark.saturating_add(1).min(max_upper_mark);
+            if next_upper_mark != self.upper_mark {
+                self.pending_go_to_line = None;
+                self.upper_mark = next_upper_mark;
+                should_redraw = true;
+            }
+            selection_y = writable_rows.saturating_sub(1);
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        if let Some(selection) = self.selection_from_coordinates(x, selection_y as u16)
+            && self.selection != Some(selection)
+        {
+            self.selection = Some(selection);
+            should_redraw = true;
+        }
+
+        if should_redraw {
+            self.format_prompt();
+        }
+        should_redraw
+    }
+
+    /// Clear the selection if one exists.
+    ///
+    /// Returns whether a redraw is due.
+    pub(crate) fn clear_selection_if_any(&mut self) -> bool {
+        if self.selection.is_none() && self.selection_anchor.is_none() {
+            return false;
+        }
+        self.clear_selection();
+        self.format_prompt();
+        true
     }
 
     /// Extract the currently selected text, with ANSI escape sequences

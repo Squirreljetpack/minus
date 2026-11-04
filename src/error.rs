@@ -49,9 +49,6 @@ pub enum SetupError {
 
     #[error("Failed to enable mouse capture")]
     EnableMouseCapture(TermError),
-
-    #[error("Couldn't determine the terminal size")]
-    TerminalSize(TermError),
 }
 
 /// Errors that can occur during clean up.

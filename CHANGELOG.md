@@ -1,6 +1,31 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
+## Unreleased
+### Added
+* `Pager::set_help_prompt` and `HashedEventRegister::set_help_prompt` for customizing the help prompt; the pager-level value takes precedence
+* Mouse selection, drag scrolling, and `Esc` to clear the selection while the search prompt is open
+* Unicode-aware search input, including cursor movement, deletion, and display columns
+
+### Changed
+* The help screen owns its prompt, so normal prompt updates made while help is open are preserved
+* Manual scrolling during search anchors subsequent incremental previews; cursor-only movement no longer resets the viewport
+* Search mode only applies selection and scrolling results from the input classifier
+* Static mode's early-exit paths print data without starting the terminal UI, and now document that lifecycle hooks do not run
+
+### Fixed
+* Cancelling search no longer disables smart case, and confirming an empty query clears all search state
+* `go_to_line` and `go_to_line_when_ready` requested while help is open settle against the document after help closes
+* Automatic hook IDs no longer collide with explicitly registered IDs
+* The event-reader pause protocol is unwind-safe, and a disconnected reactor channel no longer spins
+* Checked key and mouse binding helpers accept new bindings and only reject real conflicts
+* `HashedEventRegister::new` is a `const fn` again
+
+### Removed
+* `SearchOpts::preview_upper_mark` and `From<&PagerState> for SearchOpts`; incremental previews are returned from the search loop instead
+* Direct access to `PagerState::help_prompt`; use `Pager::set_help_prompt` instead
+* Unused `SetupError::TerminalSize` variant
+
 ## v5.7.202 [2026-11-03]
 ### Added
 * Deferred `go_to_line` and `go_to_line_when_ready` for streaming content

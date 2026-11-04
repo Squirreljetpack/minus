@@ -147,9 +147,13 @@ impl Pager {
         Ok(self.tx.send(Command::SetPrompt(text))?)
     }
 
-    /// Set the prompt shown on the pager while the help screen is open
+    /// Set the prompt shown on the pager while the help screen is open.
     ///
-    /// By default, the prompt displays `"HELP"`.
+    /// By default, `"HELP"` is displayed. This value overrides the prompt
+    /// provided by the input classifier's
+    /// [`HelpText`](crate::help::HelpText); calling
+    /// [`Pager::set_prompt`](crate::pager::Pager::set_prompt) updates the
+    /// normal prompt without affecting this one.
     ///
     /// # Panics
     /// This function panics if the given text contains newline characters.

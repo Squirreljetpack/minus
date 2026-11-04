@@ -40,6 +40,7 @@ pub fn handle_event(
 
     match ev {
         Command::SetData(text) => {
+            p.data_ended = false;
             if let Some(ref mut hs) = p.help_state {
                 hs.screen.orig_text = text;
                 hs.screen.line_count = hs.screen.orig_text.lines().count();
@@ -47,25 +48,29 @@ pub fn handle_event(
             }
             p.screen.orig_text = text;
             p.screen.line_count = p.screen.orig_text.lines().count();
-            p.reformat_display();
-            if let Some(row) = take_ready_pending(p) {
-                p.upper_mark = row;
-            }
+            reformat_and_settle(p);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::EndOfData => {
-            if let Some(line) = p.pending_go_to_line.take() {
-                let row = line_to_row_clamped(p, line);
-                if row != p.upper_mark {
-                    p.upper_mark = row;
-                    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-                }
+            p.data_ended = true;
+            // While help is open the jump belongs to the saved document; it is
+            // settled by `exit_help` once the document is restored.
+            if let Some(row) = p.take_ready_pending()
+                && row != p.upper_mark
+            {
+                p.upper_mark = row;
+                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
         }
         Command::GoToLine(line) => {
             p.pending_go_to_line = None;
             disable_follow(p, command_queue);
-            let row = line_to_row_clamped(p, line);
+            if p.help_state.is_some() {
+                // Defer the jump until the document is visible again.
+                p.pending_go_to_line = Some(line);
+                return;
+            }
+            let row = p.line_to_row_clamped(line);
             if row != p.upper_mark {
                 p.upper_mark = row;
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
@@ -74,7 +79,7 @@ pub fn handle_event(
         Command::GoToLineWhenReady(line) => {
             disable_follow(p, command_queue);
             p.pending_go_to_line = Some(line);
-            if let Some(row) = take_ready_pending(p) {
+            if let Some(row) = p.take_ready_pending() {
                 p.upper_mark = row;
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
@@ -110,65 +115,17 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::StartSelection { x, y }) => {
-            if let Some(selection) = p.selection_from_coordinates(x, y) {
-                p.selection_anchor = Some(selection);
-                p.selection = Some(selection);
-                // Move the prompt bar on while a selection is active; draw_full
-                // writes the formatted prompt
-                p.format_prompt();
+            if p.begin_selection(x, y) {
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
         }
         Command::UserInput(InputEvent::UpdateSelection { x, y }) => {
-            if p.selection_anchor.is_none() {
-                return;
-            }
-
-            let writable_rows = p.rows.saturating_sub(1);
-            if writable_rows == 0 {
-                return;
-            }
-
-            let row_count = p.screen.formatted_lines_count();
-            let max_upper_mark = row_count.saturating_sub(writable_rows);
-            let mut should_redraw = false;
-            let mut selection_y = usize::from(y);
-
-            if y == 0 {
-                let next_upper_mark = p.upper_mark.saturating_sub(1);
-                if next_upper_mark != p.upper_mark {
-                    p.pending_go_to_line = None;
-                    p.upper_mark = next_upper_mark;
-                    should_redraw = true;
-                }
-                selection_y = 0;
-            } else if selection_y >= writable_rows {
-                let next_upper_mark = p.upper_mark.saturating_add(1).min(max_upper_mark);
-                if next_upper_mark != p.upper_mark {
-                    p.pending_go_to_line = None;
-                    p.upper_mark = next_upper_mark;
-                    should_redraw = true;
-                }
-                selection_y = writable_rows.saturating_sub(1);
-            }
-
-            #[allow(clippy::cast_possible_truncation)]
-            if let Some(selection) = p.selection_from_coordinates(x, selection_y as u16)
-                && p.selection != Some(selection)
-            {
-                p.selection = Some(selection);
-                should_redraw = true;
-            }
-
-            if should_redraw {
+            if p.drag_selection(x, y) {
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
         }
         Command::UserInput(InputEvent::ClearSelection) => {
-            if p.selection.is_some() || p.selection_anchor.is_some() {
-                p.clear_selection();
-                // Restore the prompt bar now that no selection is active
-                p.format_prompt();
+            if p.clear_selection_if_any() {
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
         }
@@ -195,19 +152,13 @@ pub fn handle_event(
         Command::UserInput(InputEvent::UpdateTermArea(c, r)) => {
             p.rows = r;
             p.cols = c;
-            p.reformat_display();
-            if let Some(row) = take_ready_pending(p) {
-                p.upper_mark = row;
-            }
+            reformat_and_settle(p);
             // Readjust the text wrapping for the new number of columns
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::UpdateLineNumber(l)) => {
             p.line_numbers = l;
-            p.reformat_display();
-            if let Some(row) = take_ready_pending(p) {
-                p.upper_mark = row;
-            }
+            reformat_and_settle(p);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::Number(n)) => {
@@ -348,10 +299,7 @@ pub fn handle_event(
 
         Command::UserInput(InputEvent::HorizontalScroll(val)) => {
             p.screen.line_wrapping = val;
-            p.reformat_display();
-            if let Some(row) = take_ready_pending(p) {
-                p.upper_mark = row;
-            }
+            reformat_and_settle(p);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
 
@@ -367,7 +315,7 @@ pub fn handle_event(
 
             // A pending jump lands now: skip the incremental append draw, which
             // would write the old viewport only to be scrolled away immediately.
-            if let Some(row) = take_ready_pending(p)
+            if let Some(row) = p.take_ready_pending()
                 && row != p.upper_mark
             {
                 command_queue.push_back(Command::Io(IoCommand::SetUpperMark(row)));
@@ -417,19 +365,18 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
         Command::SetHelpPrompt(text) => {
+            if let Some(hs) = p.help_state.as_mut() {
+                hs.prompt.clone_from(&text);
+            }
             p.help_prompt = Some(text);
             if p.help_state.is_some() {
-                p.prompt = p.help_prompt.clone().unwrap_or_default();
                 p.format_prompt();
                 command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
             }
         }
         Command::SetLineNumbers(ln) => {
             p.line_numbers = ln;
-            p.reformat_display();
-            if let Some(row) = take_ready_pending(p) {
-                p.upper_mark = row;
-            }
+            reformat_and_settle(p);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::SetExitStrategy(es) => {
@@ -449,10 +396,7 @@ pub fn handle_event(
         }
         Command::LineWrapping(lw) => {
             p.screen.line_wrapping = lw;
-            p.reformat_display();
-            if let Some(row) = take_ready_pending(p) {
-                p.upper_mark = row;
-            }
+            reformat_and_settle(p);
         }
         #[cfg(feature = "static_output")]
         Command::SetRunNoOverflow(val) => p.run_no_overflow = val,
@@ -474,10 +418,7 @@ pub fn handle_event(
             {
                 p.cols = size.0 as usize;
                 p.rows = size.1 as usize;
-                p.reformat_display();
-                if let Some(row) = take_ready_pending(p) {
-                    p.upper_mark = row;
-                }
+                reformat_and_settle(p);
             }
             *p.output_sink.lock() = sink;
         }
@@ -502,7 +443,7 @@ pub fn handle_event(
 )]
 pub fn handle_io_command(
     internal_command: IoCommand,
-    mut out: &mut impl Write,
+    out: &mut impl Write,
     p: &mut PagerState,
     command_queue: &mut CommandQueue,
     #[cfg(feature = "search")] user_input_active: &Arc<(Mutex<bool>, Condvar)>,
@@ -515,7 +456,7 @@ pub fn handle_io_command(
             display::write_prompt(out, &p.displayed_prompt, p.rows.try_into().unwrap())?;
         }
         IoCommand::RedrawDisplay => {
-            display::draw_full(&mut out, p)?;
+            display::draw_full(out, p)?;
         }
         IoCommand::SetUpperMark(mut um) => {
             p.pending_go_to_line = None;
@@ -541,92 +482,128 @@ pub fn handle_io_command(
         }
         #[cfg(feature = "search")]
         IoCommand::FetchSearchQuery => {
-            // Pause the main user input thread, read search query and then restart the main input thread
-            let (lock, cvar) = (&user_input_active.0, &user_input_active.1);
-            let mut active = lock.lock();
-            *active = false;
-            drop(active);
-            cvar.notify_one();
-            let search_result = search::fetch_input(&mut out, p)?;
-            let mut active = lock.lock();
-            *active = true;
-            drop(active);
-            cvar.notify_one();
-
-            p.search_state.smart_case = search_result.smart_case;
-            // If we only have compiled regex cached, use that otherwise compile the original
-            // string query if its not empty
-            p.search_state.search_term = if search_result.compiled_regex.is_some() {
-                search_result.compiled_regex
-            } else if !search_result.string.is_empty() {
-                let compiled_regex =
-                    search::compile_regex(&search_result.string, p.search_state.smart_case);
-                if compiled_regex.is_none() {
-                    command_queue.push_back(Command::SendMessage(
-                        "Invalid regular expression. Press Enter".to_string(),
-                    ));
-                    return Ok(());
-                }
-                compiled_regex
-            } else {
-                p.search_mode = search::SearchMode::Unknown;
-                p.format_prompt();
-                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-                return Ok(());
+            // Pause the main event reader while the search prompt owns the
+            // terminal. The guard restores input on every exit path, including
+            // errors and unwinding.
+            let outcome = {
+                let _pause = InputPause::new(user_input_active);
+                search::fetch_input(out, p)?
             };
-
-            p.pending_go_to_line = None;
-            p.reformat_display();
-            if let Some(&upper_mark) = p
-                .search_state
-                .search_idx
-                .iter()
-                .nth(p.search_state.search_mark)
-            {
-                p.upper_mark = upper_mark;
-            }
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+            apply_search_outcome(p, outcome, command_queue);
         }
     }
     Ok(())
 }
 
-/// Row for `line` clamped to the last complete page.
+/// Pause the event reader for as long as this guard is alive.
 ///
-/// A line that has not been loaded yet resolves to that last page, so end of
-/// input and out-of-range jumps settle on the bottom of the document.
-fn line_to_row_clamped(p: &PagerState, line: usize) -> usize {
-    let last_page = p.last_page_upper_mark();
-    p.lines_to_row_map
-        .get(line)
-        .copied()
-        .unwrap_or(last_page)
-        .min(last_page)
+/// Restoring input in `Drop` keeps a failing or panicking search prompt from
+/// parking the reader thread forever.
+#[cfg(feature = "search")]
+struct InputPause<'a> {
+    state: &'a (Mutex<bool>, Condvar),
 }
 
-/// Take the pending [`Command::GoToLineWhenReady`] target once a full page
-/// exists below it.
-///
-/// The target is a logical line number; display rows are resolved through
-/// [`PagerState::lines_to_row_map`], so wrapping and line-number padding do not
-/// affect the target.
-fn take_ready_pending(p: &mut PagerState) -> Option<usize> {
-    let line = p.pending_go_to_line?;
-    let row = *p.lines_to_row_map.get(line)?;
-    if row > p.last_page_upper_mark() {
-        return None;
+#[cfg(feature = "search")]
+impl<'a> InputPause<'a> {
+    fn new(state: &'a (Mutex<bool>, Condvar)) -> Self {
+        let mut active = state.0.lock();
+        *active = false;
+        drop(active);
+        state.1.notify_one();
+        Self { state }
     }
+}
+
+#[cfg(feature = "search")]
+impl Drop for InputPause<'_> {
+    fn drop(&mut self) {
+        let mut active = self.state.0.lock();
+        *active = true;
+        drop(active);
+        self.state.1.notify_one();
+    }
+}
+
+/// Update search state after the prompt closes.
+///
+/// Cancelling leaves the configured smart case and the previous search
+/// untouched. Confirming an empty query clears the search so the prompt and
+/// `n`/`p` bindings agree that no search is active.
+#[cfg(feature = "search")]
+fn apply_search_outcome(
+    p: &mut PagerState,
+    outcome: search::SearchOutcome,
+    command_queue: &mut CommandQueue,
+) {
+    let search::SearchOutcome::Confirmed(confirmed) = outcome else {
+        // Restore the document after the incremental preview.
+        p.format_prompt();
+        command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        return;
+    };
+
+    p.search_state.smart_case = confirmed.smart_case;
+
+    if confirmed.query.is_empty() {
+        p.search_mode = search::SearchMode::Unknown;
+        p.search_state.search_mode = search::SearchMode::Unknown;
+        p.search_state.search_term = None;
+        p.search_state.search_idx.clear();
+        p.search_state.search_mark = 0;
+        p.reformat_display();
+        command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        return;
+    }
+
+    // If the prompt cached a compiled regex, use it; otherwise compile the
+    // query with the smart-case setting it was confirmed with.
+    let Some(compiled_regex) = confirmed
+        .compiled_regex
+        .or_else(|| search::compile_regex(&confirmed.query, p.search_state.smart_case))
+    else {
+        command_queue.push_back(Command::SendMessage(
+            "Invalid regular expression. Press Enter".to_string(),
+        ));
+        return;
+    };
+
+    p.search_state.search_term = Some(compiled_regex);
     p.pending_go_to_line = None;
-    Some(row)
+    p.reformat_display();
+    if let Some(&upper_mark) = p
+        .search_state
+        .search_idx
+        .iter()
+        .nth(p.search_state.search_mark)
+    {
+        p.upper_mark = upper_mark;
+    }
+    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+}
+
+/// Reformat the display and apply a pending jump that is now ready.
+fn reformat_and_settle(p: &mut PagerState) {
+    p.reformat_display();
+    if let Some(row) = p.take_ready_pending() {
+        p.upper_mark = row;
+    }
 }
 
 /// Leave follow mode when an explicit jump supersedes it.
 fn disable_follow(p: &mut PagerState, command_queue: &mut CommandQueue) {
-    if !p.follow_output {
+    // While help is open the document is saved in `help_state`; disable follow
+    // there so the jump is not overridden when the document is restored.
+    let follow_output = if let Some(hs) = p.help_state.as_mut() {
+        &mut hs.follow_output
+    } else {
+        &mut p.follow_output
+    };
+    if !*follow_output {
         return;
     }
-    p.follow_output = false;
+    *follow_output = false;
     p.format_prompt();
     command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
 }
@@ -634,6 +611,8 @@ fn disable_follow(p: &mut PagerState, command_queue: &mut CommandQueue) {
 #[cfg(test)]
 mod tests {
     use super::super::commands::{Command, IoCommand};
+    #[cfg(feature = "search")]
+    use super::apply_search_outcome;
     use super::handle_event;
     use crate::{Pager, PagerState, input::InputEvent, minus_core::CommandQueue, state::Selection};
     use std::fmt::Write;
@@ -849,7 +828,7 @@ mod tests {
         );
         assert!(ps.help_state.is_some());
         assert!(ps.screen.orig_text.contains("COMMAND SUMMARY"));
-        assert!(ps.prompt.contains("HELP"));
+        assert!(ps.displayed_prompt.contains("HELP"));
 
         // Pressing help again toggles it off and restores original text
         let ev2 = Command::UserInput(InputEvent::ShowHelp);
@@ -1315,5 +1294,254 @@ mod tests {
 
         assert_eq!(ps.upper_mark, 5);
         assert_eq!(ps.pending_go_to_line, None);
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn cancelling_search_preserves_smart_case_and_query() {
+        use crate::search::{SearchOutcome, compile_regex};
+
+        let mut ps = PagerState::new().unwrap();
+        ps.search_state.smart_case = true;
+        ps.search_state.search_term = compile_regex("needle", true);
+        let mut command_queue = CommandQueue::new_zero();
+
+        apply_search_outcome(&mut ps, SearchOutcome::Cancelled, &mut command_queue);
+
+        assert!(
+            ps.search_state.smart_case,
+            "cancel must not disable smart case"
+        );
+        assert!(ps.search_state.search_term.is_some());
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn confirming_an_empty_query_clears_all_search_state() {
+        use crate::search::{ConfirmedSearch, SearchMode, SearchOutcome, compile_regex};
+
+        let mut ps = PagerState::new().unwrap();
+        ps.search_mode = SearchMode::Forward;
+        ps.search_state.search_mode = SearchMode::Forward;
+        ps.search_state.smart_case = true;
+        ps.search_state.search_term = compile_regex("needle", true);
+        ps.search_state.search_idx.insert(3);
+        ps.search_state.search_mark = 1;
+        let mut command_queue = CommandQueue::new_zero();
+
+        let outcome = SearchOutcome::Confirmed(ConfirmedSearch {
+            query: String::new(),
+            compiled_regex: None,
+            smart_case: true,
+        });
+        apply_search_outcome(&mut ps, outcome, &mut command_queue);
+
+        assert!(ps.search_state.smart_case);
+        assert!(ps.search_state.search_term.is_none());
+        assert!(ps.search_state.search_idx.is_empty());
+        assert_eq!(ps.search_state.search_mark, 0);
+        assert_eq!(ps.search_mode, SearchMode::Unknown);
+        assert_eq!(ps.search_state.search_mode, SearchMode::Unknown);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn confirmed_query_compiles_and_selects_the_first_match() {
+        use crate::search::{ConfirmedSearch, SearchOutcome};
+
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 10;
+        ps.cols = 40;
+        ps.screen.orig_text = "alpha\nbeta needle\ngamma needle\n".to_string();
+        ps.reformat_display();
+        let mut command_queue = CommandQueue::new_zero();
+
+        let outcome = SearchOutcome::Confirmed(ConfirmedSearch {
+            query: "needle".to_string(),
+            compiled_regex: None,
+            smart_case: false,
+        });
+        apply_search_outcome(&mut ps, outcome, &mut command_queue);
+
+        assert!(ps.search_state.search_term.is_some());
+        assert_eq!(ps.search_state.search_idx.len(), 2);
+        assert_eq!(ps.upper_mark, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn invalid_confirmed_query_keeps_the_previous_search() {
+        use crate::search::{ConfirmedSearch, SearchOutcome, compile_regex};
+
+        let mut ps = PagerState::new().unwrap();
+        ps.search_state.search_term = compile_regex("needle", false);
+        let mut command_queue = CommandQueue::new_zero();
+
+        let outcome = SearchOutcome::Confirmed(ConfirmedSearch {
+            query: "(".to_string(),
+            compiled_regex: None,
+            smart_case: false,
+        });
+        apply_search_outcome(&mut ps, outcome, &mut command_queue);
+
+        assert!(ps.search_state.search_term.is_some());
+        assert!(matches!(
+            command_queue.pop_front(),
+            Some(Command::SendMessage(_))
+        ));
+    }
+
+    #[test]
+    fn help_prompt_override_is_independent_from_the_normal_prompt() {
+        let mut ps = PagerState::new().unwrap();
+        ps.input_classifier = Box::new(crate::input::HashedEventRegister::default());
+        ps.prompt = "normal prompt".to_string();
+        ps.format_prompt();
+        let mut command_queue = CommandQueue::new_zero();
+        let is_exited = Arc::new(AtomicBool::new(false));
+
+        handle_event(
+            Command::SetHelpPrompt("HELP OVERRIDE".to_string()),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert!(ps.displayed_prompt.contains("normal prompt"));
+
+        handle_event(
+            Command::UserInput(InputEvent::ShowHelp),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert!(ps.displayed_prompt.contains("HELP OVERRIDE"));
+        assert!(!ps.displayed_prompt.contains("normal prompt"));
+
+        // Updating the normal prompt while help is open must not overwrite
+        // the help prompt, and must survive `exit_help`.
+        handle_event(
+            Command::SetPrompt("updated prompt".to_string()),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert!(ps.displayed_prompt.contains("HELP OVERRIDE"));
+        assert!(!ps.displayed_prompt.contains("updated prompt"));
+
+        handle_event(
+            Command::UserInput(InputEvent::ShowHelp),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert!(ps.displayed_prompt.contains("updated prompt"));
+        assert!(!ps.displayed_prompt.contains("HELP OVERRIDE"));
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn pending_jump_made_during_help_settles_on_exit() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 5;
+        ps.cols = 40;
+        ps.input_classifier = Box::new(crate::input::HashedEventRegister::default());
+        ps.screen.orig_text = (0..20).fold(String::new(), |mut text, idx| {
+            let _ = writeln!(text, "line {idx}");
+            text
+        });
+        ps.reformat_display();
+        ps.follow_output = true;
+        let mut command_queue = CommandQueue::new_zero();
+        let is_exited = Arc::new(AtomicBool::new(false));
+
+        handle_event(
+            Command::UserInput(InputEvent::ShowHelp),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        handle_event(
+            Command::GoToLine(10),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert_eq!(ps.pending_go_to_line, Some(10));
+        // The help screen must not jump while it is open.
+        assert_eq!(ps.upper_mark, 0);
+
+        handle_event(
+            Command::UserInput(InputEvent::ShowHelp),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert_eq!(ps.upper_mark, 10);
+        assert_eq!(ps.pending_go_to_line, None);
+        // The jump disables follow mode on the restored document, not on the
+        // transient help screen.
+        assert!(!ps.follow_output);
+    }
+
+    #[test]
+    fn pending_jump_arriving_during_help_settles_on_exit() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 5;
+        ps.cols = 40;
+        ps.input_classifier = Box::new(crate::input::HashedEventRegister::default());
+        ps.screen.orig_text = (0..5).fold(String::new(), |mut text, idx| {
+            let _ = writeln!(text, "line {idx}");
+            text
+        });
+        ps.reformat_display();
+        let mut command_queue = CommandQueue::new_zero();
+        let is_exited = Arc::new(AtomicBool::new(false));
+
+        handle_event(
+            Command::UserInput(InputEvent::ShowHelp),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        handle_event(
+            Command::GoToLineWhenReady(10),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert_eq!(ps.pending_go_to_line, Some(10));
+
+        // The data that makes the jump possible arrives while help is open;
+        // it is appended to the saved document, not to the help screen.
+        let appended = (5..15).fold(String::new(), |mut text, idx| {
+            let _ = writeln!(text, "line {idx}");
+            text
+        });
+        handle_event(
+            Command::AppendData(appended),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert_eq!(ps.pending_go_to_line, Some(10));
+        assert_eq!(ps.upper_mark, 0);
+
+        handle_event(
+            Command::UserInput(InputEvent::ShowHelp),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert_eq!(ps.upper_mark, 10);
+        assert_eq!(ps.pending_go_to_line, None);
+        assert!(ps.screen.orig_text.contains("line 14"));
     }
 }

@@ -39,11 +39,6 @@ impl CommandQueue {
     pub const fn new_zero() -> Self {
         Self(VecDeque::new())
     }
-    /// Returns true if the queue is empty.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Store `value` for processing later
     pub fn push_back(&mut self, value: Command) {
         self.0.push_back(value);

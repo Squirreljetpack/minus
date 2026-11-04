@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crossterm::{
-    cursor::MoveTo,
+    cursor::{MoveTo, Show},
     execute, queue,
     terminal::{Clear, ClearType},
 };
@@ -142,6 +142,20 @@ pub fn write_prompt(out: &mut impl Write, text: &str, rows: u16) -> Result<(), M
 ///   - If there is one, it will display it at the prompt site
 ///   - If there isn't one, it will display the prompt in place of it
 pub fn draw_full(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
+    draw_full_with_prompt(out, ps, None)
+}
+
+/// Completely redraws the screen, optionally replacing the prompt bar.
+///
+/// When `prompt` is `Some((text, cursor_column))`, `text` is written even if
+/// [`PagerState::show_prompt`] is `false`, and the cursor is moved to
+/// `cursor_column` on the prompt row and shown. The search prompt uses this to
+/// stay visible and editable while it owns the bottom line.
+pub fn draw_full_with_prompt(
+    out: &mut impl Write,
+    ps: &mut PagerState,
+    prompt: Option<(&str, u16)>,
+) -> Result<(), MinusError> {
     super::term::move_cursor(out, 0, 0, false)?;
     queue!(out, Clear(ClearType::All))?;
 
@@ -149,7 +163,11 @@ pub fn draw_full(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusE
 
     let pager_rows: u16 = ps.rows.try_into().map_err(|_| MinusError::Conversion)?;
 
-    if ps.show_prompt {
+    if let Some((text, cursor_column)) = prompt {
+        write_prompt(out, text, pager_rows)?;
+        super::term::move_cursor(out, cursor_column, pager_rows, false)?;
+        queue!(out, Show)?;
+    } else if ps.show_prompt {
         write_prompt(out, &ps.displayed_prompt, pager_rows)?;
     }
 

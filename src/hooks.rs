@@ -13,6 +13,10 @@ use std::collections::HashMap;
 use crate::PagerState;
 
 /// Events that can have callbacks registered
+///
+/// These hooks describe the terminal-UI lifecycle. Static mode can print the
+/// data and return without starting the UI (for example when the output is not
+/// a terminal or the text fits on one screen); no hook is fired in that case.
 #[derive(Debug, Eq, PartialEq, Hash, Clone, Copy)]
 pub enum Hook {
     /// Fired just before the terminal UI is drawn (before switching to the alternate screen).
@@ -46,13 +50,25 @@ impl Hooks {
         Self::default()
     }
 
-    pub(crate) fn add_callback(&mut self, hook: Hook, mut id: u64, cb: HookCallback) {
-        if id == 0 {
-            id = self.next_id;
-            self.next_id += 1;
-        }
-
+    pub(crate) fn add_callback(&mut self, hook: Hook, id: u64, cb: HookCallback) {
         let callbacks = self.hooks.entry(hook).or_default();
+        let id = if id == 0 {
+            // Auto IDs start at 1 and skip anything already registered for
+            // this hook, including callbacks added with explicit IDs.
+            loop {
+                self.next_id = self.next_id.max(1);
+                let candidate = self.next_id;
+                self.next_id += 1;
+                if !callbacks.iter().any(|(cb_id, _)| *cb_id == candidate) {
+                    break candidate;
+                }
+            }
+        } else {
+            // Keep auto allocation from handing out this ID or a lower one.
+            self.next_id = self.next_id.max(id.saturating_add(1));
+            id
+        };
+
         assert!(
             !callbacks.iter().any(|(cb_id, _)| *cb_id == id),
             "Callback ID {id} already exists for hook {hook:?}"
@@ -76,5 +92,44 @@ impl Hooks {
                 cb(pager_state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Hook, Hooks};
+
+    fn noop() -> Box<dyn FnMut(&crate::PagerState) + Send + Sync> {
+        Box::new(|_| {})
+    }
+
+    #[test]
+    fn auto_ids_skip_explicit_ids() {
+        let mut hooks = Hooks::new();
+        hooks.add_callback(Hook::PostPagerExit, 1, noop());
+        hooks.add_callback(Hook::PostPagerExit, 0, noop());
+        hooks.add_callback(Hook::PostPagerExit, 0, noop());
+
+        let ids = hooks
+            .hooks
+            .get(&Hook::PostPagerExit)
+            .unwrap()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn auto_ids_advance_past_explicit_ids_on_other_hooks() {
+        let mut hooks = Hooks::new();
+        hooks.add_callback(Hook::PostPagerExit, 7, noop());
+        hooks.add_callback(Hook::PrePagerExit, 0, noop());
+
+        assert_eq!(
+            hooks.hooks.get(&Hook::PrePagerExit).unwrap()[0].0,
+            8,
+            "automatic IDs must not reuse an explicitly assigned ID"
+        );
     }
 }

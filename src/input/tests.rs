@@ -593,7 +593,8 @@ fn test_help_key() {
     assert!(!help.screen.contains("return to pager"));
     assert_eq!(help.prompt, "HELP");
 
-    // Role-tagged exit and help keys derive both the footer and the prompt
+    // Role-tagged exit and help keys derive the footer hint; the prompt stays
+    // the plain default.
     let mut reg_roles = HashedEventRegister::default();
     reg_roles.add_exit_key(&[]);
     reg_roles.add_help_key(&[]);
@@ -728,4 +729,60 @@ fn test_copy_bindings() {
         handle_input(mk_up(3, 3), &pager)
     );
     assert_eq!(copied.lock().unwrap().as_deref(), None);
+}
+
+#[test]
+fn checked_key_bindings_accept_new_keys_and_remaps() {
+    use crate::input::{HashedEventRegister, InputClassifier};
+
+    let mut reg = HashedEventRegister::default();
+    // The old assertion required the key to already exist; a fresh key must
+    // be accepted when `remap` is false.
+    reg.add_key_events_checked(&["z"], |_, _| InputEvent::Ignore, false);
+    reg.add_key_events_checked(&["z"], |_, _| InputEvent::Exit, true);
+
+    let ev = Event::Key(KeyEvent {
+        code: KeyCode::Char('z'),
+        modifiers: KeyModifiers::NONE,
+        kind: crossterm::event::KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    });
+    let pager = PagerState::new().unwrap();
+    assert_eq!(reg.classify_input(ev, &pager), Some(InputEvent::Exit));
+}
+
+#[test]
+#[should_panic(expected = "already defined")]
+fn checked_key_bindings_reject_conflicts_without_remap() {
+    use crate::input::HashedEventRegister;
+
+    let mut reg = HashedEventRegister::default();
+    reg.add_key_events_checked(&["j"], |_, _| InputEvent::Ignore, false);
+}
+
+#[test]
+fn checked_mouse_bindings_accept_new_bindings_and_remaps() {
+    use crate::input::HashedEventRegister;
+
+    let mut reg = HashedEventRegister::default();
+    reg.add_mouse_events_checked(&["right:down"], |_, _| InputEvent::Ignore, false);
+    reg.add_mouse_events_checked(&["right:down"], |_, _| InputEvent::ClearSelection, true);
+}
+
+#[test]
+#[should_panic(expected = "already defined")]
+fn checked_mouse_bindings_reject_conflicts_without_remap() {
+    use crate::input::HashedEventRegister;
+
+    let mut reg = HashedEventRegister::default();
+    reg.add_mouse_events_checked(&["scroll:up"], |_, _| InputEvent::Ignore, false);
+}
+
+#[test]
+#[should_panic(expected = "Help prompt cannot contain newlines")]
+fn classifier_help_prompt_rejects_newlines() {
+    use crate::input::HashedEventRegister;
+
+    let mut reg = HashedEventRegister::default();
+    reg.set_help_prompt("HELP\nsecond line");
 }
