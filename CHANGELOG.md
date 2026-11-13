@@ -1,7 +1,7 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
-## Unreleased
+## v5.7.203 [2026-11-13]
 ### Added
 * `Pager::set_help_prompt` and `HashedEventRegister::set_help_prompt` for customizing the help prompt; the pager-level value takes precedence
 * Mouse selection, drag scrolling, and `Esc` to clear the selection while the search prompt is open
