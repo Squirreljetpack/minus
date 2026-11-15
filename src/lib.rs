@@ -141,6 +141,8 @@
 //! | Ctrl+Shift+h/Ctrl+h | Toggle line wrapping and allow horizontal scrolling                          |
 //! | \[n\] Arrow left/h  | Scroll left by n number of line(s). If n is omitted, scroll left by 1 line   |
 //! | \[n\] Arrow right/l | Scroll right by n number of line(s). If n is omitted, scroll right by 1 line |
+//! | Ctrl+Arrow left     | Scroll left by half a screen                                                 |
+//! | Ctrl+Arrow right    | Scroll right by half a screen                                                |
 //! | Page Up             | Scroll up by entire page                                                     |
 //! | Page Down/Space     | Scroll down by entire page                                                   |
 //! | \[n\] Enter         | Scroll down by n number of line(s).                                          |
@@ -197,6 +199,9 @@ mod dynamic_pager;
 pub mod error;
 pub mod help;
 pub mod hooks;
+#[cfg(feature = "image")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+pub mod image;
 pub mod input;
 #[path = "core/mod.rs"]
 mod minus_core;
@@ -218,6 +223,9 @@ pub use static_pager::page_all;
 pub use minus_core::RunMode;
 #[cfg(feature = "search")]
 pub use search::SearchMode;
+
+#[cfg(feature = "image")]
+pub use image::{DynamicImage, Image, ImageAlign, ImageProtocol, ImageRotation, ImageSize};
 
 pub use error::MinusError;
 pub use pager::Pager;

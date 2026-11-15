@@ -431,8 +431,7 @@ fn draw_wrapping_line_numbers() {
     assert!(draw_full(&mut out, &mut pager).is_ok());
 
     let written = String::from_utf8(out).expect("Should have written valid UTF-8");
-    let expected =
-        " 2. Line 1: This is the line\n\r    who is 1\n\r 3. Line 2: This is the line\n\r    who is 2";
+    let expected = " 2. Line 1: This is the line\n\r    who is 1\n\r 3. Line 2: This is the line\n\r    who is 2";
     assert!(written.contains(expected));
 }
 

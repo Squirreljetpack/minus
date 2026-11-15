@@ -321,6 +321,27 @@ pub enum InputEvent {
     ToggleSmartCase,
     /// Show help message in the prompt area.
     ShowHelp,
+    /// Focus the topmost image visible on screen so that the image keys act on it.
+    #[cfg(feature = "image")]
+    FocusTopImage,
+    /// Leave image focus mode.
+    #[cfg(feature = "image")]
+    ExitImageFocus,
+    /// Zoom the focused image in.
+    #[cfg(feature = "image")]
+    ImageZoomIn,
+    /// Zoom the focused image out.
+    #[cfg(feature = "image")]
+    ImageZoomOut,
+    /// Reset the size and zoom of every image to the values it was registered with.
+    #[cfg(feature = "image")]
+    ImageResetAll,
+    /// Rotate the focused image a quarter turn clockwise.
+    #[cfg(feature = "image")]
+    ImageRotateCw,
+    /// Rotate the focused image a quarter turn counter-clockwise.
+    #[cfg(feature = "image")]
+    ImageRotateCcw,
 }
 
 /// Classifies the input and returns the appropriate [`InputEvent`]
@@ -506,7 +527,12 @@ where
         let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
         InputEvent::UpdateLeftMark(ps.left_mark.saturating_add(position))
     });
-    // TODO: Add keybindings for left right scrolling
+    map.add_described_key_events(&["c-left"], "half-page left", |_, ps| {
+        InputEvent::UpdateLeftMark(ps.left_mark.saturating_sub(ps.cols / 2))
+    });
+    map.add_described_key_events(&["c-right"], "half-page right", |_, ps| {
+        InputEvent::UpdateLeftMark(ps.left_mark.saturating_add(ps.cols / 2))
+    });
 
     map.add_resize_event(|ev, _| {
         let Event::Resize(cols, rows) = ev else {
@@ -715,6 +741,22 @@ impl InputClassifier for DefaultInputClassifier {
             }) if modifiers == KeyModifiers::CONTROL.intersection(KeyModifiers::SHIFT) => {
                 Some(InputEvent::HorizontalScroll(!ps.screen.line_wrapping))
             }
+
+            // Half-page horizontal scrolling
+            Event::Key(KeyEvent {
+                code: KeyCode::Left,
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            }) => Some(InputEvent::UpdateLeftMark(
+                ps.left_mark.saturating_sub(ps.cols / 2),
+            )),
+            Event::Key(KeyEvent {
+                code: KeyCode::Right,
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            }) => Some(InputEvent::UpdateLeftMark(
+                ps.left_mark.saturating_add(ps.cols / 2),
+            )),
 
             Event::Key(KeyEvent {
                 code: KeyCode::Char('h'),

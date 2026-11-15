@@ -1,7 +1,7 @@
 mod unterminated {
     use crate::screen::{FormatOpts, Rows, format_text_block};
 
-    const fn get_append_opts_template(text: &'_ str) -> FormatOpts<'_, Rows> {
+    fn get_append_opts_template(text: &'_ str) -> FormatOpts<'_, Rows> {
         FormatOpts {
             buffer: Vec::new(),
             text,
@@ -15,6 +15,14 @@ mod unterminated {
             prev_unterminated: 0,
             line_wrapping: true,
             line_number_padding: crate::LineNumbers::EXTRA_PADDING,
+            #[cfg(feature = "image")]
+            image: crate::screen::ImageFormatArgs {
+                byte_offset: 0,
+                rows: 24,
+                replacements: &mut [],
+                protocol: crate::image::ImageProtocol::Sixel,
+                cell_size: (10, 20),
+            },
         }
     }
 

@@ -786,3 +786,107 @@ fn classifier_help_prompt_rejects_newlines() {
     let mut reg = HashedEventRegister::default();
     reg.set_help_prompt("HELP\nsecond line");
 }
+
+fn plain_key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent {
+        code,
+        modifiers: KeyModifiers::NONE,
+        kind: crossterm::event::KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    })
+}
+
+fn ctrl_key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent {
+        code,
+        modifiers: KeyModifiers::CONTROL,
+        kind: crossterm::event::KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    })
+}
+
+#[test]
+fn half_page_horizontal_scroll_bindings() {
+    let mut pager = PagerState::new().unwrap();
+    pager.cols = 80;
+    pager.screen.line_wrapping = false;
+
+    // A half page is half the terminal width, and scrolling left saturates.
+    assert_eq!(
+        Some(InputEvent::UpdateLeftMark(0)),
+        handle_input(ctrl_key(KeyCode::Left), &pager)
+    );
+    assert_eq!(
+        Some(InputEvent::UpdateLeftMark(40)),
+        handle_input(ctrl_key(KeyCode::Right), &pager)
+    );
+
+    pager.left_mark = 30;
+    assert_eq!(
+        Some(InputEvent::UpdateLeftMark(70)),
+        handle_input(ctrl_key(KeyCode::Right), &pager)
+    );
+    pager.left_mark = 10;
+    assert_eq!(
+        Some(InputEvent::UpdateLeftMark(0)),
+        handle_input(ctrl_key(KeyCode::Left), &pager)
+    );
+}
+
+#[cfg(feature = "image")]
+#[test]
+fn image_keys_toggle_focus_and_gate_on_it() {
+    use crate::input::HashedEventRegister;
+
+    let mut pager = PagerState::new().unwrap();
+
+    // The image keys are opt-in: the default register leaves `i` unbound.
+    assert_eq!(
+        Some(InputEvent::Ignore),
+        handle_input(plain_key(KeyCode::Char('i')), &pager)
+    );
+
+    let mut reg = HashedEventRegister::default();
+    reg.add_image_keys();
+    pager.input_classifier = Box::new(reg);
+
+    // Unfocused: `i` asks for focus, `Esc` keeps clearing the selection and the
+    // image keys do nothing.
+    assert_eq!(
+        Some(InputEvent::FocusTopImage),
+        handle_input(plain_key(KeyCode::Char('i')), &pager)
+    );
+    assert_eq!(
+        Some(InputEvent::ClearSelection),
+        handle_input(plain_key(KeyCode::Esc), &pager)
+    );
+    for (ev, expected) in [
+        (plain_key(KeyCode::Char('+')), InputEvent::Ignore),
+        (plain_key(KeyCode::Char('-')), InputEvent::Ignore),
+        (plain_key(KeyCode::Char('=')), InputEvent::Ignore),
+        (plain_key(KeyCode::Char('r')), InputEvent::Ignore),
+        (plain_key(KeyCode::Char('R')), InputEvent::Ignore),
+    ] {
+        assert_eq!(Some(expected), handle_input(ev, &pager));
+    }
+
+    // Focused: `i` and `Esc` both leave image focus and the image keys act.
+    pager.focused_image = Some(7);
+    assert_eq!(
+        Some(InputEvent::ExitImageFocus),
+        handle_input(plain_key(KeyCode::Char('i')), &pager)
+    );
+    assert_eq!(
+        Some(InputEvent::ExitImageFocus),
+        handle_input(plain_key(KeyCode::Esc), &pager)
+    );
+    for (ev, expected) in [
+        (plain_key(KeyCode::Char('+')), InputEvent::ImageZoomIn),
+        (plain_key(KeyCode::Char('-')), InputEvent::ImageZoomOut),
+        (plain_key(KeyCode::Char('=')), InputEvent::ImageResetAll),
+        (plain_key(KeyCode::Char('r')), InputEvent::ImageRotateCw),
+        (plain_key(KeyCode::Char('R')), InputEvent::ImageRotateCcw),
+    ] {
+        assert_eq!(Some(expected), handle_input(ev, &pager));
+    }
+}

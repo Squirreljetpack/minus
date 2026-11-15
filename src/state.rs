@@ -215,6 +215,19 @@ pub struct PagerState {
     pub(crate) help_prompt: Option<String>,
     /// Saved state while help screen is active.
     pub(crate) help_state: Option<HelpState>,
+    /// Identifier of the image the image keys currently act on.
+    ///
+    /// Set through [`Pager::set_image_focus`](crate::pager::Pager::set_image_focus)
+    /// or the `focus image` key, and cleared as soon as that image is no longer
+    /// part of the document.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, cfg(feature = "image"))]
+    pub focused_image: Option<u64>,
+    /// Whether image focus was requested while no image was visible yet.
+    ///
+    /// The next reformat that produces a visible image focuses its topmost one.
+    #[cfg(feature = "image")]
+    pub(crate) image_focus_pending: bool,
     /// The output sink configured for the pager.
     pub output_sink: Arc<Mutex<Box<dyn OutputSink>>>,
 }
@@ -229,6 +242,10 @@ pub(crate) fn default_hint_style() -> ContentStyle {
         ..ContentStyle::default()
     }
 }
+
+/// Prompt shown in place of the normal prompt while an image is focused.
+#[cfg(feature = "image")]
+pub(crate) const IMAGE_FOCUS_HINT: &str = "IMAGE: +/- zoom, r/R rotate, = reset all, Esc/i exit";
 
 /// Render a style into the SGR prefix that [`SetStyle`] writes for it (the
 /// terminating reset is applied by `format_prompt` itself).
@@ -304,6 +321,10 @@ impl PagerState {
             data_ended: false,
             selection_anchor: None,
             help_state: None,
+            #[cfg(feature = "image")]
+            focused_image: None,
+            #[cfg(feature = "image")]
+            image_focus_pending: false,
             output_sink,
         };
 
@@ -362,6 +383,14 @@ impl PagerState {
             self.screen.line_number_padding,
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
+            #[cfg(feature = "image")]
+            screen::ImageFormatArgs {
+                byte_offset: 0,
+                rows: self.rows.saturating_sub(1).max(1),
+                replacements: &mut self.screen.image_replacements,
+                protocol: self.screen.image_protocol,
+                cell_size: self.screen.cell_size,
+            },
         );
 
         #[cfg(feature = "search")]
@@ -369,6 +398,11 @@ impl PagerState {
             self.search_state.search_idx = format_result.append_search_idx;
             self.search_state.search_mark =
                 next_nth_match(&self.search_state.search_idx, self.upper_mark, 0).unwrap_or(0);
+        }
+        #[cfg(feature = "image")]
+        {
+            self.screen.image_spans = format_result.image_spans;
+            self.sync_image_focus();
         }
         self.lines_to_row_map = format_result.lines_to_row_map;
         self.screen.max_line_length = format_result.max_line_length;
@@ -421,10 +455,18 @@ impl PagerState {
         // While a selection is active, swap the prompt for the
         // application-configured hint, if any
         let selection_hint = if self.selection.is_some() || self.selection_anchor.is_some() {
-            self.selection_hint.as_ref()
+            self.selection_hint.as_deref()
         } else {
             None
         };
+
+        // A focused image swaps in the image keys hint, unless the help
+        // screen (which has its own prompt) is open
+        #[cfg(feature = "image")]
+        let image_hint =
+            (self.help_state.is_none() && self.focused_image.is_some()).then_some(IMAGE_FOCUS_HINT);
+        #[cfg(not(feature = "image"))]
+        let image_hint: Option<&str> = None;
 
         // And lastly, the string that contains the prompt or msg or toast
         // or the active-selection hint. While help is open its prompt wins
@@ -432,10 +474,11 @@ impl PagerState {
         // precedence.
         let prompt_str = self
             .toast
-            .as_ref()
+            .as_deref()
             .or(selection_hint)
-            .or(self.message.as_ref())
-            .or_else(|| self.help_state.as_ref().map(|hs| &hs.prompt))
+            .or(image_hint)
+            .or(self.message.as_deref())
+            .or_else(|| self.help_state.as_ref().map(|hs| hs.prompt.as_str()))
             .unwrap_or(&self.prompt);
 
         #[cfg(feature = "search")]
@@ -467,7 +510,7 @@ impl PagerState {
         // push the prompt/msg/toast/selection hint
         if self.toast.is_some() {
             format_string.push_str(TOAST_SPEC);
-        } else if selection_hint.is_some() {
+        } else if selection_hint.is_some() || image_hint.is_some() {
             format_string.push_str(&style_prefix(self.selection_hint_style));
         } else if self.message.is_some() {
             format_string.push_str(MSG_SPEC);
@@ -543,7 +586,12 @@ impl PagerState {
 
     /// Exit help mode, restoring the original document and scroll position.
     pub(crate) fn exit_help(&mut self) {
-        if let Some(saved) = self.help_state.take() {
+        #[cfg_attr(not(feature = "image"), allow(unused_mut))]
+        if let Some(mut saved) = self.help_state.take() {
+            #[cfg(feature = "image")]
+            {
+                saved.screen.cell_size = self.screen.cell_size;
+            }
             self.screen = saved.screen;
             self.upper_mark = saved.upper_mark;
             self.left_mark = saved.left_mark;
@@ -763,13 +811,109 @@ impl PagerState {
     }
 
     pub(crate) fn render_rows_for_display(&self, start: usize, end: usize) -> Vec<Cow<'_, str>> {
-        (start..end)
-            .filter_map(|absolute_row| self.render_row_for_display(absolute_row))
-            .collect()
+        #[cfg(not(feature = "image"))]
+        {
+            (start..end)
+                .filter_map(|absolute_row| self.render_row_for_display(absolute_row))
+                .collect()
+        }
+        #[cfg(feature = "image")]
+        {
+            let mut rows: Vec<Cow<'_, str>> = (start..end)
+                .filter_map(|absolute_row| self.render_row_for_display(absolute_row))
+                .collect();
+            screen::slice_image_spans(
+                &self.screen.image_spans,
+                start,
+                if self.screen.line_wrapping {
+                    0
+                } else {
+                    self.left_mark
+                },
+                self.image_avail_cols(),
+                &mut rows,
+            );
+            rows
+        }
+    }
+
+    /// Content columns available to an image on the current terminal.
+    #[cfg(feature = "image")]
+    fn image_avail_cols(&self) -> usize {
+        screen::image_avail_cols(
+            self.line_numbers,
+            self.screen.line_count(),
+            self.screen.line_number_padding,
+            self.cols,
+        )
+    }
+
+    /// Whether `start..end` covers an image drawn with escape sequences that a
+    /// partial redraw cannot scroll, so the whole screen has to be repainted.
+    #[cfg(feature = "image")]
+    pub(crate) fn has_overlay_image_in_range(&self, start: usize, end: usize) -> bool {
+        self.screen.image_spans.iter().any(|span| {
+            span.overlaps(start, end)
+                && matches!(
+                    span.encoded.as_ref(),
+                    crate::image::EncodedImage::Sixel(_) | crate::image::EncodedImage::Iterm2(_)
+                )
+        })
+    }
+
+    /// Identifier of the topmost image that overlaps the visible rows.
+    #[cfg(feature = "image")]
+    pub(crate) fn topmost_visible_image_id(&self) -> Option<u64> {
+        let start = self.upper_mark;
+        // The last terminal row is the prompt, so the visible content rows are
+        // `rows - 1`; a single-row viewport still covers one row.
+        let end = start.saturating_add(self.rows.saturating_sub(1).max(1));
+        self.screen
+            .image_spans
+            .iter()
+            .find(|span| span.overlaps(start, end))
+            .map(|span| span.replacement_id)
+    }
+
+    /// Reconcile [`PagerState::focused_image`] with the freshly formatted document.
+    ///
+    /// A focus that no longer refers to a registered image is dropped, and a
+    /// pending focus request lands on the topmost visible image as soon as one
+    /// is rendered.
+    ///
+    /// Returns whether the focus changed, so a caller that does not format the
+    /// prompt afterwards can refresh it.
+    #[cfg(feature = "image")]
+    pub(crate) fn sync_image_focus(&mut self) -> bool {
+        if self.help_state.is_some() {
+            return false;
+        }
+        let before = self.focused_image;
+        if let Some(id) = self.focused_image
+            && !self.screen.image_replacements.iter().any(|r| r.id == id)
+        {
+            self.focused_image = None;
+        }
+        if self.image_focus_pending
+            && let Some(id) = self.topmost_visible_image_id()
+        {
+            self.focused_image = Some(id);
+            self.image_focus_pending = false;
+        }
+        self.focused_image != before
     }
 
     fn render_row_for_display(&self, absolute_row: usize) -> Option<Cow<'_, str>> {
         let raw_row = self.screen.formatted_lines.get(absolute_row)?;
+        #[cfg(feature = "image")]
+        if self
+            .screen
+            .image_spans
+            .iter()
+            .any(|span| span.contains_row(absolute_row))
+        {
+            return Some(raw_row.into());
+        }
         let Some((start_col, end_col)) = self.selection_bounds_for_row(absolute_row) else {
             return Some(if self.screen.line_wrapping {
                 raw_row.into()
@@ -809,13 +953,11 @@ impl PagerState {
     }
 
     const fn line_number_padding(&self) -> usize {
-        if self.line_numbers.is_on() {
-            minus_core::utils::digits(self.screen.line_count())
-                + self.screen.line_number_padding
-                + 2
-        } else {
-            0
-        }
+        display::line_number_prefix_cols(
+            self.line_numbers.is_on(),
+            self.screen.line_count(),
+            self.screen.line_number_padding,
+        )
     }
 
     fn selection_bounds_for_row(&self, absolute_row: usize) -> Option<(usize, usize)> {
@@ -891,9 +1033,17 @@ impl PagerState {
             text,
             self.line_numbers,
             self.cols.try_into().unwrap(),
+            #[cfg(feature = "image")]
+            self.rows.saturating_sub(1).max(1),
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
         );
+        // Appending can emit image spans without a reformat; a pending image
+        // focus lands on them here.
+        #[cfg(feature = "image")]
+        if self.sync_image_focus() {
+            self.format_prompt();
+        }
         let new_lc = self.screen.line_count();
         let new_lc_dgts = minus_core::utils::digits(new_lc);
         #[cfg(feature = "search")]
@@ -908,6 +1058,11 @@ impl PagerState {
 
         if self.line_numbers.is_on() && (new_lc_dgts != old_lc_dgts && old_lc_dgts != 0) {
             self.reformat_display();
+            return AppendStyle::FullRedraw;
+        }
+
+        #[cfg(feature = "image")]
+        if append_result.has_images {
             return AppendStyle::FullRedraw;
         }
 

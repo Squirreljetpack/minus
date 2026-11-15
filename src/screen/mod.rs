@@ -1,6 +1,10 @@
 //! Provides functions for getting analysis of the text data inside minus.
 //!
 //! This module is still a work is progress and is subject to change.
+#[cfg(feature = "image")]
+use crate::image::{
+    EncodedImage, FormattedImageSpan, ImageProtocol, ImageReplacement, SpanSlice, detect_cell_size,
+};
 use crate::{
     LineNumbers,
     minus_core::{self, utils::LinesRowMap},
@@ -9,6 +13,9 @@ use crate::{
 use regex::Regex;
 
 use std::{borrow::Cow, fmt};
+
+#[cfg(feature = "image")]
+use std::sync::Arc;
 
 #[cfg(feature = "search")]
 use {crate::search, std::collections::BTreeSet};
@@ -122,6 +129,18 @@ pub struct Screen {
     pub(crate) line_wrapping: bool,
     /// Extra left padding for line numbers
     pub(crate) line_number_padding: usize,
+    /// Byte-range image replacements for document text.
+    #[cfg(feature = "image")]
+    pub(crate) image_replacements: Vec<ImageReplacement>,
+    /// Encoded image spans corresponding to row ranges in [`Self::formatted_lines`].
+    #[cfg(feature = "image")]
+    pub(crate) image_spans: Vec<FormattedImageSpan>,
+    /// Graphics protocol used when encoding image replacements.
+    #[cfg(feature = "image")]
+    pub(crate) image_protocol: ImageProtocol,
+    /// Cached terminal cell dimensions in pixels `(width_px, height_px)`.
+    #[cfg(feature = "image")]
+    pub(crate) cell_size: (u16, u16),
 }
 
 impl Screen {
@@ -144,12 +163,25 @@ impl Screen {
         self.max_line_length
     }
 
+    /// Replace the source text, refreshing the derived line count and
+    /// discarding any formatted image state.
+    pub(crate) fn set_orig_text(&mut self, text: String) {
+        self.orig_text = text;
+        self.line_count = self.orig_text.lines().count();
+        #[cfg(feature = "image")]
+        {
+            self.image_replacements.clear();
+            self.image_spans.clear();
+        }
+    }
+
     /// Insert the text into the []
     pub(crate) fn push_screen_buf(
         &mut self,
         text: TextBlock,
         line_numbers: LineNumbers,
         cols: u16,
+        #[cfg(feature = "image")] rows: usize,
         #[cfg(feature = "search")] search_term: Option<&Regex>,
     ) -> FormatResult {
         // If the last line of self.screen.orig_text is not terminated by than the first line of
@@ -170,13 +202,25 @@ impl Screen {
         // that should be truncated from [`self.formatted_lines`] to update the last line
         self.formatted_lines
             .truncate(self.formatted_lines.len() - self.unterminated);
+        #[cfg(feature = "image")]
+        {
+            let truncated_len = self.formatted_lines.len();
+            self.image_spans
+                .retain(|span| span.end_row <= truncated_len);
+        }
 
-        let append_props = {
+        #[cfg_attr(not(feature = "image"), allow(unused_mut))]
+        let mut append_props = {
             let attachment = if clean_append {
                 None
             } else {
                 self.orig_text.lines().last()
             };
+            #[cfg(feature = "image")]
+            let byte_offset = self
+                .orig_text
+                .len()
+                .saturating_sub(attachment.map_or(0, str::len));
 
             let append_opts = FormatOpts {
                 buffer: &mut self.formatted_lines,
@@ -191,10 +235,21 @@ impl Screen {
                 line_number_padding: self.line_number_padding,
                 #[cfg(feature = "search")]
                 search_term,
+                #[cfg(feature = "image")]
+                image: ImageFormatArgs {
+                    byte_offset,
+                    rows,
+                    replacements: &mut self.image_replacements,
+                    protocol: self.image_protocol,
+                    cell_size: self.cell_size,
+                },
             };
             format_text_block(append_opts)
         };
         self.orig_text.push_str(text);
+        #[cfg(feature = "image")]
+        self.image_spans
+            .extend(std::mem::take(&mut append_props.image_spans));
 
         let (num_unterminated, lines_formatted, max_line_length) = (
             append_props.num_unterminated,
@@ -222,6 +277,14 @@ impl Default for Screen {
             line_count: 0,
             max_line_length: 0,
             unterminated: 0,
+            #[cfg(feature = "image")]
+            image_replacements: Vec::new(),
+            #[cfg(feature = "image")]
+            image_spans: Vec::new(),
+            #[cfg(feature = "image")]
+            image_protocol: ImageProtocol::default(),
+            #[cfg(feature = "image")]
+            cell_size: detect_cell_size(),
         }
     }
 }
@@ -326,6 +389,21 @@ impl AppendableBuffer for &mut ReusableRows<'_> {
     }
 }
 
+/// Parameters for inline/block image replacement formatting.
+#[cfg(feature = "image")]
+pub(crate) struct ImageFormatArgs<'a> {
+    /// Byte offset in `orig_text` where the formatted buffer starts.
+    pub byte_offset: usize,
+    /// Available viewport rows for scaling images.
+    pub rows: usize,
+    /// Byte-range image replacements.
+    pub replacements: &'a mut [ImageReplacement],
+    /// Active terminal graphics protocol.
+    pub protocol: ImageProtocol,
+    /// Terminal cell dimensions `(width_px, height_px)`.
+    pub cell_size: (u16, u16),
+}
+
 pub(crate) struct FormatOpts<'a, B>
 where
     B: AppendableBuffer,
@@ -358,6 +436,9 @@ where
     pub line_wrapping: bool,
     /// Value of [`Screen::line_number_padding`]
     pub line_number_padding: usize,
+    /// Image formatting configuration and replacement registry
+    #[cfg(feature = "image")]
+    pub image: ImageFormatArgs<'a>,
 }
 
 /// Contains the formatted rows along with some basic information about the text formatted
@@ -383,6 +464,349 @@ pub(crate) struct FormatResult {
     /// The length of longest line encountered in the formatted text block
     pub max_line_length: usize,
     pub clean_append: bool,
+    /// Encoded image spans generated while formatting this text block
+    #[cfg(feature = "image")]
+    pub image_spans: Vec<FormattedImageSpan>,
+    /// Whether any image spans were produced for this text block
+    #[cfg(feature = "image")]
+    pub has_images: bool,
+}
+
+struct LogicalLineCtx<'a, B>
+where
+    B: AppendableBuffer,
+{
+    buffer: &'a mut B,
+    line_number_digits: usize,
+    line_numbers: LineNumbers,
+    cols: usize,
+    line_wrapping: bool,
+    line_number_padding: usize,
+    #[cfg(feature = "search")]
+    search_term: Option<&'a Regex>,
+    #[cfg(feature = "search")]
+    append_search_idx: &'a mut BTreeSet<usize>,
+    #[cfg(feature = "image")]
+    rows: usize,
+    #[cfg(feature = "image")]
+    image_replacements: &'a mut [ImageReplacement],
+    #[cfg(feature = "image")]
+    /// Index of the first image replacement not yet consumed by a previous
+    /// line; `image_replacements` is sorted by `range.start`.
+    image_cursor: usize,
+    #[cfg(feature = "image")]
+    image_protocol: ImageProtocol,
+    #[cfg(feature = "image")]
+    cell_size: (u16, u16),
+    #[cfg(feature = "image")]
+    image_spans: &'a mut Vec<FormattedImageSpan>,
+    #[cfg(feature = "image")]
+    has_images: &'a mut bool,
+    /// Width of the widest image emitted so far, in terminal cells.
+    #[cfg(feature = "image")]
+    max_line_length: &'a mut usize,
+}
+
+#[cfg(feature = "image")]
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+#[cfg(feature = "image")]
+fn image_budget(
+    line_number_digits: usize,
+    show_line_numbers: LineNumbers,
+    line_number_padding: usize,
+    cols: usize,
+    rows: usize,
+) -> (bool, usize, usize, usize) {
+    let (line_numbers, padding, avail_cols) = prefix_geometry(
+        line_number_digits,
+        show_line_numbers,
+        line_number_padding,
+        cols,
+    );
+    (line_numbers, padding, avail_cols.max(1), rows.max(1))
+}
+
+/// Columns left for image content on a terminal of `cols` columns.
+#[cfg(feature = "image")]
+pub(crate) fn image_avail_cols(
+    show_line_numbers: LineNumbers,
+    line_count: usize,
+    line_number_padding: usize,
+    cols: usize,
+) -> usize {
+    image_budget(
+        minus_core::utils::digits(line_count),
+        show_line_numbers,
+        line_number_padding,
+        cols,
+        1,
+    )
+    .2
+}
+
+/// Replace the formatted rows of every image span touched by `start..start + rows.len()`
+/// with the part of the image that is actually on screen.
+///
+/// Images are drawn over the cells that follow their first row, so a span that is
+/// clipped vertically or horizontally has to be re-rendered rather than copied
+/// out of [`Screen::formatted_lines`]. `left_mark` is the number of content
+/// columns scrolled off the left edge; callers pass `0` while line wrapping is
+/// on.
+#[cfg(feature = "image")]
+pub(crate) fn slice_image_spans<'a>(
+    image_spans: &'a [FormattedImageSpan],
+    start: usize,
+    left_mark: usize,
+    avail_cols: usize,
+    rows: &mut [Cow<'a, str>],
+) {
+    let actual_end = start + rows.len();
+    for span in image_spans {
+        if !span.overlaps(start, actual_end) {
+            continue;
+        }
+        let vis_start = span.start_row.max(start);
+        let vis_end = span.end_row.min(actual_end);
+        if vis_start >= vis_end {
+            continue;
+        }
+        let skip_rows = vis_start - span.start_row;
+        let drop_rows = span.end_row - vis_end;
+        let clipped = skip_rows != 0 || drop_rows != 0;
+        let panned = left_mark != 0 || span.encoded.width() > avail_cols;
+        if !clipped && !panned && !span.encoded.needs_draw_render() {
+            continue;
+        }
+
+        let last_row = span.encoded.height().saturating_sub(drop_rows);
+        for image_row in skip_rows..last_row {
+            let slice = SpanSlice {
+                first_row: skip_rows,
+                last_row,
+                left_mark,
+                avail_cols,
+                prefix: span.prefix_for(image_row),
+                draw: true,
+            };
+            rows[vis_start - start + image_row - skip_rows] =
+                Cow::Owned(span.encoded.render_row(image_row, &slice));
+        }
+    }
+}
+
+fn emit_text_segment<B: AppendableBuffer>(
+    ctx: &mut LogicalLineCtx<'_, B>,
+    segment: &str,
+    line_number: usize,
+    show_first_line_number: bool,
+    formatted_row_count: &mut usize,
+) -> usize {
+    let rows = format_line_with_prefix(
+        segment,
+        ctx.line_number_digits,
+        line_number,
+        ctx.line_numbers,
+        ctx.cols,
+        ctx.line_wrapping,
+        ctx.line_number_padding,
+        show_first_line_number,
+    );
+
+    #[cfg(feature = "search")]
+    let rows = format_search_rows(rows, ctx.search_term);
+
+    #[cfg(feature = "search")]
+    let added = collect_rows(
+        ctx.buffer,
+        rows,
+        *formatted_row_count,
+        ctx.append_search_idx,
+    );
+    #[cfg(not(feature = "search"))]
+    let added = collect_rows(ctx.buffer, rows);
+
+    *formatted_row_count += added;
+    added
+}
+
+#[cfg(feature = "image")]
+#[derive(Clone, Copy)]
+struct SpanLinePrefix {
+    line_numbers: bool,
+    padding: usize,
+    line_number: Option<usize>,
+}
+
+#[cfg(feature = "image")]
+fn emit_encoded_span<B: AppendableBuffer>(
+    buffer: &mut B,
+    encoded: &Arc<EncodedImage>,
+    replacement_id: u64,
+    prefix_spec: SpanLinePrefix,
+    formatted_row_count: &mut usize,
+    image_spans: &mut Vec<FormattedImageSpan>,
+    max_line_length: &mut usize,
+) -> usize {
+    let first_prefix = FormattedRow {
+        row: Cow::Borrowed(""),
+        show_line_numbers: prefix_spec.line_numbers,
+        line_number: prefix_spec.line_number,
+        padding: prefix_spec.padding,
+    }
+    .to_string();
+    let prefix = FormattedRow {
+        row: Cow::Borrowed(""),
+        show_line_numbers: prefix_spec.line_numbers,
+        line_number: None,
+        padding: prefix_spec.padding,
+    }
+    .to_string();
+
+    let start_row = *formatted_row_count;
+    let height = encoded.height().max(1);
+    // The image is drawn unclipped; a draw pass re-renders the rows whenever
+    // the visible window differs from this one.
+    for row in 0..height {
+        let pfx = if row == 0 { &first_prefix } else { &prefix };
+        buffer.push_fmt(encoded.render_row(row, &SpanSlice::full(height, pfx)));
+    }
+    *max_line_length = (*max_line_length).max(encoded.width());
+
+    let end_row = start_row + height;
+    *formatted_row_count = end_row;
+    image_spans.push(FormattedImageSpan {
+        start_row,
+        end_row,
+        first_prefix,
+        prefix,
+        encoded: Arc::clone(encoded),
+        replacement_id,
+    });
+    height
+}
+
+fn emit_logical_line<B: AppendableBuffer>(
+    ctx: &mut LogicalLineCtx<'_, B>,
+    line: &str,
+    #[cfg_attr(not(feature = "image"), allow(unused_variables))] line_start: usize,
+    line_number: usize,
+    formatted_row_count: &mut usize,
+) -> usize {
+    #[cfg(feature = "image")]
+    {
+        let line_end = line_start + line.len();
+        // `image_replacements` is sorted by `range.start`, so skip the ones that
+        // end before this line and stop at the first that starts after it. The
+        // cursor advances monotonically across lines, keeping this O(N + M).
+        while ctx.image_cursor < ctx.image_replacements.len()
+            && ctx.image_replacements[ctx.image_cursor].range.end <= line_start
+        {
+            ctx.image_cursor += 1;
+        }
+        let start_idx = ctx.image_cursor;
+        let end_idx = ctx.image_replacements[start_idx..]
+            .iter()
+            .position(|r| r.range.start >= line_end)
+            .map_or(ctx.image_replacements.len(), |off| start_idx + off);
+        let has_overlap = ctx.image_replacements[start_idx..end_idx]
+            .iter()
+            .any(|r| !r.range.is_empty() && r.range.start < line_end && r.range.end > line_start);
+        if has_overlap {
+            let (line_numbers, padding, avail_cols, avail_rows) = image_budget(
+                ctx.line_number_digits,
+                ctx.line_numbers,
+                ctx.line_number_padding,
+                ctx.cols,
+                ctx.rows,
+            );
+            let mut cursor = 0usize;
+            let mut is_first = true;
+            let mut rows_added = 0usize;
+
+            for idx in start_idx..end_idx {
+                let r_start = ctx.image_replacements[idx].range.start;
+                let r_end = ctx.image_replacements[idx].range.end;
+                if r_start >= r_end || r_start >= line_end || r_end <= line_start {
+                    continue;
+                }
+
+                let seg_start =
+                    floor_char_boundary(line, r_start.clamp(line_start, line_end) - line_start);
+                let seg_end =
+                    floor_char_boundary(line, r_end.clamp(line_start, line_end) - line_start);
+                if seg_start < cursor {
+                    continue;
+                }
+
+                if seg_start > cursor {
+                    rows_added += emit_text_segment(
+                        ctx,
+                        &line[cursor..seg_start],
+                        line_number,
+                        is_first,
+                        formatted_row_count,
+                    );
+                    is_first = false;
+                }
+
+                if r_start >= line_start {
+                    let encoded = ctx.image_replacements[idx].encode(
+                        ctx.image_protocol,
+                        avail_cols,
+                        avail_rows,
+                        ctx.cell_size,
+                    );
+                    if let Some(encoded) = encoded {
+                        *ctx.has_images = true;
+                        rows_added += emit_encoded_span(
+                            ctx.buffer,
+                            &encoded,
+                            ctx.image_replacements[idx].id,
+                            SpanLinePrefix {
+                                line_numbers,
+                                padding,
+                                line_number: (line_numbers && is_first).then_some(line_number),
+                            },
+                            formatted_row_count,
+                            ctx.image_spans,
+                            ctx.max_line_length,
+                        );
+                    } else if seg_end > seg_start {
+                        rows_added += emit_text_segment(
+                            ctx,
+                            &line[seg_start..seg_end],
+                            line_number,
+                            is_first,
+                            formatted_row_count,
+                        );
+                    }
+                    is_first = false;
+                }
+
+                cursor = seg_end;
+            }
+
+            if cursor < line.len() {
+                rows_added += emit_text_segment(
+                    ctx,
+                    &line[cursor..],
+                    line_number,
+                    is_first,
+                    formatted_row_count,
+                );
+            }
+            return rows_added;
+        }
+    }
+
+    emit_text_segment(ctx, line, line_number, true, formatted_row_count)
 }
 
 /// Makes the text that will be displayed.
@@ -391,54 +815,7 @@ pub(crate) fn format_text_block<B>(mut opts: FormatOpts<'_, B>) -> FormatResult
 where
     B: AppendableBuffer,
 {
-    // Formatting a text block not only requires us to format each line according to the terminal
-    // configuration and the main applications's preference but also gather some basic information
-    // about the text that we formatted. The basic information that we gather is supplied along
-    // with the formatted lines in the FormatResult's tracking variables.
-    //
-    // This is a high level overview of how the text formatting works.
-    //
-    // For a text block, we hae a couple of things to care about:-
-    // * Each line is formatted using the using the `formatted_line()` function.
-    //   After a line has been formatted using the `formatted_line()` function, calling `.len()` on
-    //   the returned vector will give the number of rows that it would span on the terminal.
-    //   For less confusion, we call this *row span of that line*.
-    // * The first line can have an attachment, in the sense that it can be part of the last line of the
-    //   already present text. In that case the FrmatResult::attachment will hold a `Some(...)`
-    //   value. `clean_append` keeps track of this: it will be false if an attachment is available.
-    // * Formatting of the lines between the first line and last line ie. *middle lines*, is actually
-    //   rather simple: we simply format them
-    // * The last is also similar to the middle lines except for one exception:-
-    //
-    //      If it isn't terminated by a \n then we need to find how many rows it
-    //      will span in the terminal and set it to the `unterminated` count.
-    //
-    //   More on this is described in the unterminated section.
-    //
-    // * We also have more things to take care like `append_search_idx` but most of these
-    //   either documented in their respective section or self-understanable so not discussed here.
-    //
-    // Now the good stuff...
-    // * First, if there's an attachment, we merge it with the actual text to be formatted
-    //   and tweak certain parameters (see below)
-    // * Then  we split the entire text block into two parts: rest_lines and last_line.
-    // * Next we format the rest_lines, and all update the tracking variables.
-    // * Next we format the last line and keep it separate to calculate unterminated.
-    // * If there's exactly one line to format, it will automatically behave as last_line and there
-    //   will be no rest_lines.
-    // * After all the formatting is done, we return the format results.
-
-    // Compute the text to be format and set clean_append
     let to_format = if let Some(attached_text) = opts.attachment {
-        // Tweak certain parameters if we are joining the last line of already present text with the first line of
-        // incoming text.
-        //
-        // First reduce line count by 1 if, because the first line of the incoming text should have the same line
-        // number as the last line. Hence all subsequent lines must get a line number less than expected.
-        //
-        // Next subtract the number of rows that the last line occupied from formatted_lines_count since it is
-        // also getting reformatted. This can be easily accomplished by taking help of [`PagerState::unterminated`]
-        // which we get in opts.prev_unterminated.
         opts.lines_count = opts.lines_count.saturating_sub(1);
         opts.formatted_lines_count = opts
             .formatted_lines_count
@@ -452,6 +829,7 @@ where
         opts.text.to_string()
     };
 
+    let base_ptr = to_format.as_ptr() as usize;
     let lines = to_format
         .lines()
         .enumerate()
@@ -468,6 +846,10 @@ where
         lines_to_row_map: LinesRowMap::new(),
         max_line_length: 0,
         clean_append: opts.attachment.is_none(),
+        #[cfg(feature = "image")]
+        image_spans: Vec::new(),
+        #[cfg(feature = "image")]
+        has_images: false,
     };
 
     let line_number_digits = minus_core::utils::digits(opts.lines_count + to_format_size);
@@ -477,77 +859,75 @@ where
         return fr;
     }
 
-    // Number of rows that have been formatted so far
-    // Whenever a line is formatted, this will be incremented to te number of rows that the formatted line has occupied
     let mut formatted_row_count = opts.formatted_lines_count;
+    let last_idx = lines.len() - 1;
+    let mut last_line_rows = 0;
 
-    let (last_idx, last_line_text) = lines.last().copied().unwrap();
-    for (idx, line) in lines.iter().take(lines.len().saturating_sub(1)) {
-        fr.lines_to_row_map.insert(formatted_row_count, true);
-        fr.max_line_length = fr.max_line_length.max(line.len());
-
-        let rows = format_line(
-            line,
+    #[cfg(feature = "image")]
+    let image_cursor = opts
+        .image
+        .replacements
+        .partition_point(|r| r.range.end <= opts.image.byte_offset);
+    #[cfg(feature = "image")]
+    let mut image_max_width = 0usize;
+    {
+        let mut ctx = LogicalLineCtx {
+            buffer: &mut opts.buffer,
             line_number_digits,
-            opts.lines_count + idx,
-            opts.line_numbers,
-            opts.cols,
-            opts.line_wrapping,
-            opts.line_number_padding,
-        );
+            line_numbers: opts.line_numbers,
+            cols: opts.cols,
+            line_wrapping: opts.line_wrapping,
+            line_number_padding: opts.line_number_padding,
+            #[cfg(feature = "search")]
+            search_term: opts.search_term,
+            #[cfg(feature = "search")]
+            append_search_idx: &mut fr.append_search_idx,
+            #[cfg(feature = "image")]
+            rows: opts.image.rows,
+            #[cfg(feature = "image")]
+            image_replacements: opts.image.replacements,
+            #[cfg(feature = "image")]
+            image_cursor,
+            #[cfg(feature = "image")]
+            image_protocol: opts.image.protocol,
+            #[cfg(feature = "image")]
+            cell_size: opts.image.cell_size,
+            #[cfg(feature = "image")]
+            image_spans: &mut fr.image_spans,
+            #[cfg(feature = "image")]
+            has_images: &mut fr.has_images,
+            #[cfg(feature = "image")]
+            max_line_length: &mut image_max_width,
+        };
 
-        #[cfg(feature = "search")]
-        let rows = format_search_rows(rows, opts.search_term);
+        #[cfg(feature = "image")]
+        let byte_offset = opts.image.byte_offset;
+        #[cfg(not(feature = "image"))]
+        let byte_offset = 0usize;
 
-        #[cfg(feature = "search")]
-        {
-            formatted_row_count += collect_rows(
-                &mut opts.buffer,
-                rows,
-                formatted_row_count,
-                &mut fr.append_search_idx,
+        for (idx, line) in lines {
+            fr.lines_to_row_map.insert(formatted_row_count, true);
+            fr.max_line_length = fr.max_line_length.max(line.len());
+            let rel_start = (line.as_ptr() as usize).saturating_sub(base_ptr);
+            let rows_added = emit_logical_line(
+                &mut ctx,
+                line,
+                byte_offset + rel_start,
+                opts.lines_count + idx,
+                &mut formatted_row_count,
             );
-        }
-
-        #[cfg(not(feature = "search"))]
-        {
-            formatted_row_count += collect_rows(&mut opts.buffer, rows);
+            if idx == last_idx {
+                last_line_rows = rows_added;
+            }
         }
     }
 
-    let last_line = format_line(
-        last_line_text,
-        line_number_digits,
-        opts.lines_count + last_idx,
-        opts.line_numbers,
-        opts.cols,
-        opts.line_wrapping,
-        opts.line_number_padding,
-    );
-    #[cfg(feature = "search")]
-    let last_line = format_search_rows(last_line, opts.search_term);
-
-    let last_line_rows = last_line.size_hint().1.unwrap();
-
-    fr.lines_to_row_map.insert(formatted_row_count, true);
-    fr.max_line_length = fr.max_line_length.max(last_line_text.len());
-
-    #[cfg(feature = "search")]
+    #[cfg(feature = "image")]
     {
-        formatted_row_count += collect_rows(
-            &mut opts.buffer,
-            last_line,
-            formatted_row_count,
-            &mut fr.append_search_idx,
-        );
+        fr.max_line_length = fr.max_line_length.max(image_max_width);
     }
 
-    #[cfg(not(feature = "search"))]
-    {
-        formatted_row_count += collect_rows(&mut opts.buffer, last_line);
-    }
-
-    // Calculate number of rows which are part of last line and are left unterminated  due to absence of \n
+    // Calculate number of rows which are part of last line and are left unterminated due to absence of \n
     fr.num_unterminated = if opts.text.ends_with('\n') {
         // If the last line ends with \n, then the line is complete so nothing is left as unterminated
         0
@@ -559,6 +939,7 @@ where
     fr
 }
 
+#[cfg(feature = "search")]
 pub(crate) fn format_line(
     line: Line<'_>,
     len_line_number: usize,
@@ -568,31 +949,64 @@ pub(crate) fn format_line(
     line_wrapping: bool,
     line_number_padding: usize,
 ) -> impl Iterator<Item = FormattedRow<'_>> {
+    format_line_with_prefix(
+        line,
+        len_line_number,
+        line_number,
+        show_line_numbers,
+        cols,
+        line_wrapping,
+        line_number_padding,
+        true,
+    )
+}
+
+/// Whether line numbers are shown, the padding width they reserve, and the
+/// columns left for content. Shared by text wrapping and image sizing.
+const fn prefix_geometry(
+    len_line_number: usize,
+    show_line_numbers: LineNumbers,
+    line_number_padding: usize,
+    cols: usize,
+) -> (bool, usize, usize) {
+    let line_numbers = show_line_numbers.is_on();
+    let padding = len_line_number + line_number_padding + 1;
+    let cols_avail = if line_numbers {
+        cols.saturating_sub(padding + 2)
+    } else {
+        cols
+    };
+    (line_numbers, padding, cols_avail)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_line_with_prefix(
+    line: Line<'_>,
+    len_line_number: usize,
+    line_number: usize,
+    show_line_numbers: LineNumbers,
+    cols: usize,
+    line_wrapping: bool,
+    line_number_padding: usize,
+    show_first_line_number: bool,
+) -> impl Iterator<Item = FormattedRow<'_>> {
     assert!(
         !line.contains('\n'),
         "Newlines found in appending line {line:?}",
     );
-    let line_numbers = matches!(
+    // Padding is the space the actual line text is shifted by to accommodate
+    // line numbers: `len_line_number` digits + `line_number_padding` + 1 (for
+    // '.') + 1 (for the space after it). The content columns shrink by the same
+    // amount while wrapping.
+    let (line_numbers, padding, cols_avail) = prefix_geometry(
+        len_line_number,
         show_line_numbers,
-        LineNumbers::Enabled | LineNumbers::AlwaysOn
+        line_number_padding,
+        cols,
     );
-
-    // NOTE: Only relevant when line numbers are active
-    // Padding is the space that the actual line text will be shifted to accommodate for
-    // line numbers. This is equal to:-
-    // line_number_padding + len_line_number + 1 (for '.') + 1 (for 1 space)
-    //
-    // We reduce this from the number of available columns as this space cannot be used for
-    // actual line display when wrapping the lines
-    let padding = len_line_number + line_number_padding + 1;
 
     // Wrap the line and return an iterator over all the rows
     let enumerated_rows = if line_wrapping {
-        let cols_avail = if line_numbers {
-            cols.saturating_sub(padding + 2)
-        } else {
-            cols
-        };
         textwrap::wrap(line, cols_avail)
     } else {
         vec![Cow::from(line)]
@@ -603,7 +1017,7 @@ pub(crate) fn format_line(
     enumerated_rows.map(move |(i, row)| FormattedRow {
         row,
         show_line_numbers: line_numbers,
-        line_number: if line_numbers && i == 0 {
+        line_number: if line_numbers && show_first_line_number && i == 0 {
             Some(line_number)
         } else {
             None
@@ -668,6 +1082,7 @@ where
     row_count
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn format_lines_into(
     buffer: &mut Rows,
     text: &String,
@@ -676,6 +1091,7 @@ pub(crate) fn format_lines_into(
     line_wrapping: bool,
     line_number_padding: usize,
     #[cfg(feature = "search")] search_term: Option<&regex::Regex>,
+    #[cfg(feature = "image")] image: ImageFormatArgs<'_>,
 ) -> FormatResult {
     let mut reusable_rows = ReusableRows::new(buffer);
     let format_opts = FormatOpts {
@@ -691,6 +1107,8 @@ pub(crate) fn format_lines_into(
         search_term,
         line_wrapping,
         line_number_padding,
+        #[cfg(feature = "image")]
+        image,
     };
     let fr = format_text_block(format_opts);
     reusable_rows.finish();

@@ -647,6 +647,60 @@ impl Pager {
         self.tx.send(Command::EndOfData)?;
         Ok(())
     }
+
+    /// Replace the UTF-8 byte slice `range` in the pager's original text with `image`.
+    ///
+    /// Replaces any existing replacement overlapping `range`. Invalidates when
+    /// [`Pager::set_text`](Self::set_text) replaces the document text, and
+    /// automatically re-encodes when the terminal resizes or the graphics
+    /// protocol changes.
+    ///
+    /// # Errors
+    /// Returns [`MinusError::Communication`](crate::MinusError::Communication)
+    /// if the pager receiver has disconnected.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn replace_with_image(
+        &self,
+        range: std::ops::Range<usize>,
+        image: crate::image::Image,
+    ) -> crate::Result {
+        self.tx.send(Command::ReplaceWithImage(range, image))?;
+        Ok(())
+    }
+
+    /// Select the terminal graphics backend used to render images.
+    ///
+    /// Defaults to [`ImageProtocol::Sixel`](crate::image::ImageProtocol::Sixel).
+    ///
+    /// # Errors
+    /// Returns [`MinusError::Communication`](crate::MinusError::Communication)
+    /// if the pager receiver has disconnected.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn set_image_protocol(&self, protocol: crate::image::ImageProtocol) -> crate::Result {
+        self.tx.send(Command::SetImageProtocol(protocol))?;
+        Ok(())
+    }
+
+    /// Take image focus, so that the image keys act on the topmost visible image.
+    ///
+    /// An image that is already on screen is focused immediately. If none is
+    /// visible yet, the topmost image is focused as soon as one appears, which
+    /// is what callers streaming a document want: request focus before sending
+    /// the text and its image replacements.
+    ///
+    /// Passing `false` releases the focus and cancels a pending request.
+    ///
+    /// # Errors
+    /// Returns [`MinusError::Communication`](crate::MinusError::Communication)
+    /// if the pager receiver has disconnected.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn set_image_focus(&self, focus: bool) -> crate::Result {
+        self.tx.send(Command::SetImageFocus(focus))?;
+        Ok(())
+    }
 }
 
 impl Default for Pager {

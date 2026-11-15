@@ -52,6 +52,15 @@ pub fn draw_for_change(
         new_lower_bound = line_count;
     }
 
+    #[cfg(feature = "image")]
+    if *new_upper_mark != ps.upper_mark
+        && (ps.has_overlay_image_in_range(ps.upper_mark, lower_bound)
+            || ps.has_overlay_image_in_range(*new_upper_mark, new_lower_bound))
+    {
+        ps.upper_mark = *new_upper_mark;
+        return draw_full(out, ps);
+    }
+
     let delta = new_upper_mark.abs_diff(ps.upper_mark);
     // Sometimes the value of delta is too large that we can rather use the value of the writable rows to
     // achieve the same effect with better performance. This means that we have draw to less lines to the terminal
@@ -290,9 +299,10 @@ pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Resul
 
     // Calculate the lower_mark by adding either the rows or line_count depending
     // on the minimality
-    let lower_mark = ps.upper_mark.saturating_add(writable_rows.min(line_count));
+    let mut lower_mark = ps.upper_mark.saturating_add(writable_rows.min(line_count));
     if lower_mark > line_count {
         ps.upper_mark = line_count.saturating_sub(writable_rows);
+        lower_mark = ps.upper_mark.saturating_add(writable_rows.min(line_count));
     }
 
     let display_lines = ps.render_rows_for_display(ps.upper_mark, lower_mark);
@@ -423,6 +433,48 @@ pub fn crop_line_for_horizontal_scroll(
     std::borrow::Cow::Owned(out)
 }
 
+/// Display columns occupied by the line-number prefix (`digits + extra + 2`).
+#[must_use]
+pub const fn line_number_prefix_cols(
+    line_numbers: bool,
+    line_count: usize,
+    extra_padding: usize,
+) -> usize {
+    if line_numbers {
+        minus_core::utils::digits(line_count) + extra_padding + 2
+    } else {
+        0
+    }
+}
+
+/// Byte offset immediately after the formatted line-number prefix on `line`.
+#[must_use]
+pub fn line_number_prefix_end(
+    line: &str,
+    line_numbers: bool,
+    line_count: usize,
+    extra_padding: usize,
+) -> usize {
+    if !line_numbers {
+        return 0;
+    }
+    let prefix_width = line_number_prefix_cols(true, line_count, extra_padding);
+    let bytes = line.as_bytes();
+    let mut byte_idx = 0;
+    let mut prefix_cols = 0;
+    while byte_idx < bytes.len() && prefix_cols < prefix_width {
+        let esc_len = csi_escape_len(bytes, byte_idx);
+        if esc_len > 0 {
+            byte_idx += esc_len;
+            continue;
+        }
+        let ch = line[byte_idx..].chars().next().unwrap();
+        prefix_cols += char_display_width(ch);
+        byte_idx += ch.len_utf8();
+    }
+    byte_idx
+}
+
 #[must_use]
 pub fn get_horizontal_scroll_bounds(
     line: &str,
@@ -432,33 +484,13 @@ pub fn get_horizontal_scroll_bounds(
     line_count: usize,
     extra_padding: usize,
 ) -> (usize, usize, usize) {
-    let line_number_padding = if line_numbers {
-        minus_core::utils::digits(line_count) + extra_padding + 2
-    } else {
-        0
-    };
+    let line_number_padding = line_number_prefix_cols(line_numbers, line_count, extra_padding);
 
     let bytes = line.as_bytes();
-    let mut byte_idx = 0;
-
     // Skip the line number prefix by visible display width so ANSI sequences
     // (present in non-test builds) and test builds are handled uniformly.
-    let first_end = if line_numbers {
-        let mut prefix_cols = 0;
-        while byte_idx < bytes.len() && prefix_cols < line_number_padding {
-            let esc_len = csi_escape_len(bytes, byte_idx);
-            if esc_len > 0 {
-                byte_idx += esc_len;
-                continue;
-            }
-            let ch = line[byte_idx..].chars().next().unwrap();
-            prefix_cols += char_display_width(ch);
-            byte_idx += ch.len_utf8();
-        }
-        byte_idx
-    } else {
-        0
-    };
+    let first_end = line_number_prefix_end(line, line_numbers, line_count, extra_padding);
+    let mut byte_idx = first_end;
 
     // Skip `start` visible columns in the content.
     let mut skipped_cols = 0;

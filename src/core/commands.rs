@@ -74,6 +74,12 @@ pub enum Command {
     IncrementalSearchCondition(Box<dyn Fn(&SearchOpts) -> bool + Send + Sync + 'static>),
     #[cfg(feature = "search")]
     SetSmartCase(bool),
+    #[cfg(feature = "image")]
+    ReplaceWithImage(std::ops::Range<usize>, crate::image::Image),
+    #[cfg(feature = "image")]
+    SetImageProtocol(crate::image::ImageProtocol),
+    #[cfg(feature = "image")]
+    SetImageFocus(bool),
 
     Io(IoCommand),
 }
@@ -105,6 +111,21 @@ impl PartialEq for Command {
             (Self::IncrementalSearchCondition(_), Self::IncrementalSearchCondition(_)) => true,
             #[cfg(feature = "search")]
             (Self::SetSmartCase(s1), Self::SetSmartCase(s2)) => s1 == s2,
+            #[cfg(feature = "image")]
+            (Self::ReplaceWithImage(t1, i1), Self::ReplaceWithImage(t2, i2)) => {
+                t1 == t2
+                    && i1.align == i2.align
+                    && i1.width == i2.width
+                    && i1.height == i2.height
+                    && i1.zoom.to_bits() == i2.zoom.to_bits()
+                    && i1.rotation == i2.rotation
+                    && i1.data.width() == i2.data.width()
+                    && i1.data.height() == i2.data.height()
+            }
+            #[cfg(feature = "image")]
+            (Self::SetImageProtocol(p1), Self::SetImageProtocol(p2)) => p1 == p2,
+            #[cfg(feature = "image")]
+            (Self::SetImageFocus(f1), Self::SetImageFocus(f2)) => f1 == f2,
             (Self::GoToLine(l1), Self::GoToLine(l2)) => l1 == l2,
             (Self::GoToLineWhenReady(l1), Self::GoToLineWhenReady(l2)) => l1 == l2,
             (Self::EndOfData, Self::EndOfData) => true,
@@ -146,6 +167,19 @@ impl Debug for Command {
             Self::UserInput(input) => write!(f, "UserInput({input:?})"),
             Self::FollowOutput(follow_output) => write!(f, "FollowOutput({follow_output:?})"),
             Self::SetOutputSink(_) => write!(f, "SetOutputSink"),
+            #[cfg(feature = "image")]
+            Self::ReplaceWithImage(range, img) => {
+                write!(
+                    f,
+                    "ReplaceWithImage({range:?}, {}x{})",
+                    img.data.width(),
+                    img.data.height()
+                )
+            }
+            #[cfg(feature = "image")]
+            Self::SetImageProtocol(p) => write!(f, "SetImageProtocol({p:?})"),
+            #[cfg(feature = "image")]
+            Self::SetImageFocus(focus) => write!(f, "SetImageFocus({focus:?})"),
             Self::Io(c) => write!(f, "Io({c:?})"),
         }
     }

@@ -409,12 +409,167 @@ fn line_matches_query(line: &str, query: &Regex) -> bool {
     query.is_match(stripped.as_ref())
 }
 
+/// Horizontal-scroll geometry for cropping preview text rows. Image rows are
+/// left uncropped so their escape sequences survive intact.
+#[cfg(feature = "image")]
+#[derive(Clone, Copy)]
+struct PreviewCrop {
+    cols: usize,
+    left_mark: usize,
+    line_numbers: bool,
+    line_count: usize,
+    extra_padding: usize,
+}
+
+#[cfg(feature = "image")]
+impl PreviewCrop {
+    fn crop<'s>(&self, line: &'s str) -> Cow<'s, str> {
+        display::crop_line_for_horizontal_scroll(
+            line,
+            self.cols,
+            self.left_mark,
+            self.line_numbers,
+            self.line_count,
+            self.extra_padding,
+        )
+    }
+}
+
+struct PreviewBuffer<'a> {
+    lines: Vec<Cow<'a, str>>,
+    /// When set, text rows are cropped as they are pushed so the buffer can be
+    /// written back raw, image rows and all.
+    #[cfg(feature = "image")]
+    crop: Option<PreviewCrop>,
+}
+
+impl<'a> PreviewBuffer<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            lines: Vec::with_capacity(cap),
+            #[cfg(feature = "image")]
+            crop: None,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn push_text(&mut self, line: Cow<'a, str>) {
+        #[cfg(feature = "image")]
+        let line = if let Some(crop) = self.crop {
+            match line {
+                Cow::Borrowed(s) => crop.crop(s),
+                Cow::Owned(s) => Cow::Owned(crop.crop(&s).into_owned()),
+            }
+        } else {
+            line
+        };
+        self.lines.push(line);
+    }
+
+    fn extend_text<I: IntoIterator<Item = Cow<'a, str>>>(&mut self, iter: I) {
+        for line in iter {
+            self.push_text(line);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.lines.truncate(len);
+    }
+
+    #[cfg(not(feature = "image"))]
+    fn rotate_left(&mut self, mid: usize) {
+        self.lines.rotate_left(mid);
+    }
+
+    /// Extend from `iso.screen.formatted_lines[start_row..end_row]`, keeping
+    /// image rows raw, optionally highlighting matches in text rows (excluding
+    /// any line-number prefix), and slicing visible Sixel spans.
+    #[cfg(feature = "image")]
+    fn extend_from_screen(
+        &mut self,
+        iso: &IncrementalSearchOpts<'a>,
+        start_row: usize,
+        end_row: usize,
+        query: Option<&Regex>,
+    ) {
+        let base = self.lines.len();
+        let line_numbers = iso.line_numbers.is_on();
+        let line_count = iso.screen.line_count();
+        for (offset, stored) in iso.screen.formatted_lines[start_row..end_row]
+            .iter()
+            .enumerate()
+        {
+            let row = start_row + offset;
+            let stored = stored.as_str();
+            if iso
+                .screen
+                .image_spans
+                .iter()
+                .any(|span| span.contains_row(row))
+            {
+                self.lines.push(Cow::Borrowed(stored));
+                continue;
+            }
+            if let Some(query) = query {
+                let pfx_end = display::line_number_prefix_end(
+                    stored,
+                    line_numbers,
+                    line_count,
+                    iso.screen.line_number_padding,
+                );
+                let (prefix, content) = stored.split_at(pfx_end);
+                if line_matches_query(content, query) {
+                    let highlighted = highlight_matches_args(content, query, false);
+                    self.push_text(Cow::Owned(format!("{prefix}{highlighted}")));
+                    continue;
+                }
+            }
+            self.push_text(Cow::Borrowed(stored));
+        }
+        screen::slice_image_spans(
+            &iso.screen.image_spans,
+            start_row,
+            if iso.screen.line_wrapping {
+                0
+            } else {
+                iso.initial_left_mark
+            },
+            screen::image_avail_cols(
+                iso.line_numbers,
+                line_count,
+                iso.screen.line_number_padding,
+                iso.cols,
+            ),
+            &mut self.lines[base..],
+        );
+    }
+}
+
+/// The crop geometry for a preview, or `None` when rows need no cropping
+/// (line wrapping on, or no images to keep raw).
+#[cfg(feature = "image")]
+const fn preview_crop(iso: &IncrementalSearchOpts<'_>) -> Option<PreviewCrop> {
+    if iso.screen.line_wrapping || iso.screen.image_spans.is_empty() {
+        return None;
+    }
+    Some(PreviewCrop {
+        cols: iso.cols,
+        left_mark: iso.initial_left_mark,
+        line_numbers: iso.line_numbers.is_on(),
+        line_count: iso.screen.line_count(),
+        extra_padding: iso.screen.line_number_padding,
+    })
+}
+
 fn preview_line<'a>(
     iso: &IncrementalSearchOpts<'a>,
     query: &Regex,
     line_idx: usize,
     line: &'a str,
-    visible_lines: &mut Vec<Cow<'a, str>>,
+    visible_lines: &mut PreviewBuffer<'a>,
     upper_mark: &mut Option<usize>,
     wrapped: bool,
 ) {
@@ -424,6 +579,63 @@ fn preview_line<'a>(
     }
 
     let row_start = *iso.lines_to_row_map.get(line_idx).unwrap_or(&0);
+    #[cfg(feature = "image")]
+    let row_end = iso
+        .lines_to_row_map
+        .get(line_idx + 1)
+        .copied()
+        .unwrap_or_else(|| iso.screen.formatted_lines_count());
+    #[cfg(feature = "image")]
+    if iso
+        .screen
+        .image_spans
+        .iter()
+        .any(|span| span.overlaps(row_start, row_end))
+    {
+        let end = row_end.min(iso.screen.formatted_lines_count());
+        let is_image_row = |row: usize| {
+            iso.screen
+                .image_spans
+                .iter()
+                .any(|span| span.contains_row(row))
+        };
+        let line_numbers = iso.line_numbers.is_on();
+        let line_count = iso.screen.line_count();
+
+        // Anchor at the first matching text row; image rows and line-number
+        // prefixes are excluded so neither is matched as text.
+        let start = if upper_mark.is_none() {
+            let Some(match_row) = (row_start..end).find(|&row| {
+                (wrapped || row >= iso.initial_upper_mark)
+                    && !is_image_row(row)
+                    && iso.screen.formatted_lines.get(row).is_some_and(|stored| {
+                        let pfx_end = display::line_number_prefix_end(
+                            stored,
+                            line_numbers,
+                            line_count,
+                            iso.screen.line_number_padding,
+                        );
+                        line_matches_query(&stored[pfx_end..], query)
+                    })
+            }) else {
+                return;
+            };
+            *upper_mark = Some(match_row);
+            match_row
+        } else {
+            row_start
+        };
+
+        let avail = iso.writable_rows.saturating_sub(visible_lines.len());
+        if avail == 0 {
+            return;
+        }
+        let stop = end.min(start.saturating_add(avail));
+        if start < stop {
+            visible_lines.extend_from_screen(iso, start, stop, Some(query));
+        }
+        return;
+    }
     let mut match_row_idx = None;
     let formatted_rows = screen::format_line(
         line,
@@ -439,7 +651,7 @@ fn preview_line<'a>(
         .enumerate()
         .map(|(i, (sfr, is_match))| {
             if is_match {
-                if wrapped || row_start + i >= iso.initial_upper_mark {
+                if match_row_idx.is_none() && (wrapped || row_start + i >= iso.initial_upper_mark) {
                     match_row_idx = Some(row_start + i);
                 }
                 Cow::Owned(sfr.to_string())
@@ -459,9 +671,9 @@ fn preview_line<'a>(
         let match_row_idx = match_row_idx.unwrap();
         let skip_rows = match_row_idx.saturating_sub(row_start);
         *upper_mark = Some(match_row_idx);
-        visible_lines.extend(formatted_rows.drain(skip_rows..));
+        visible_lines.extend_text(formatted_rows.drain(skip_rows..));
     } else {
-        visible_lines.append(&mut formatted_rows);
+        visible_lines.extend_text(formatted_rows);
     }
 
     if visible_lines.len() >= iso.writable_rows {
@@ -472,7 +684,7 @@ fn preview_line<'a>(
 fn incremental_preview<'a>(
     iso: &IncrementalSearchOpts<'a>,
     query: &'a Regex,
-) -> Option<(usize, Vec<Cow<'a, str>>)> {
+) -> Option<(usize, PreviewBuffer<'a>)> {
     if iso.writable_rows == 0 {
         return None;
     }
@@ -482,7 +694,11 @@ fn incremental_preview<'a>(
         .row_to_line(iso.initial_upper_mark)?
         .saturating_sub(1);
 
-    let mut visible_lines: Vec<Cow<str>> = Vec::with_capacity(iso.writable_rows);
+    let mut visible_lines = PreviewBuffer::with_capacity(iso.writable_rows);
+    #[cfg(feature = "image")]
+    {
+        visible_lines.crop = preview_crop(iso);
+    }
     let mut upper_mark = None;
 
     for (line_idx, line) in iso
@@ -506,42 +722,11 @@ fn incremental_preview<'a>(
         }
     }
 
-    // visible_lines places the first search march as its first element. However if the match is
-    // near the EOF, it might not fill up completely and show blank lines on the display.
-    // We fix this by filling visible_lines by as many rows such that a pageful of data can be
-    // displayed.
-    let clamped_upper_mark = if let Some(um) = upper_mark
-        && visible_lines.len() < iso.writable_rows
-    {
-        let start = iso
-            .screen
-            .formatted_lines_count()
-            .saturating_sub(iso.writable_rows);
-        let to_insert = um.saturating_sub(start);
-        let shift = visible_lines.len();
-
-        visible_lines.extend(
-            iso.screen
-                .formatted_lines
-                .iter()
-                .skip(start)
-                .take(to_insert)
-                .map(Into::into),
-        );
-        visible_lines.rotate_left(shift);
-        Some(start)
-    } else {
-        None
-    };
-
     if upper_mark.is_none() {
-        for (line_idx, line) in iso
-            .screen
-            .orig_text
-            .lines()
-            .enumerate()
-            .take(start_line_idx)
-        {
+        for (line_idx, line) in iso.screen.orig_text.lines().enumerate() {
+            if upper_mark.is_none() && line_idx >= start_line_idx {
+                break;
+            }
             preview_line(
                 iso,
                 query,
@@ -557,12 +742,63 @@ fn incremental_preview<'a>(
         }
     }
 
-    if let Some(um) = upper_mark {
-        let preview_upper_mark = clamped_upper_mark.unwrap_or(um);
-        Some((preview_upper_mark, visible_lines))
+    // visible_lines places the first search match as its first element. However if the match is
+    // near the EOF, it might not fill up completely and show blank lines on the display.
+    // We fix this by filling visible_lines by as many rows such that a pageful of data can be
+    // displayed.
+    #[cfg(feature = "image")]
+    if let Some(um) = upper_mark
+        && visible_lines.len() < iso.writable_rows
+    {
+        let total_rows = iso.screen.formatted_lines_count();
+        let start = total_rows.saturating_sub(iso.writable_rows);
+        if start < um {
+            let mut full = PreviewBuffer::with_capacity(total_rows.saturating_sub(start));
+            full.crop = preview_crop(iso);
+            full.extend_from_screen(iso, start, total_rows, Some(query));
+            return Some((start, full));
+        }
+    }
+
+    #[cfg(not(feature = "image"))]
+    let clamped_upper_mark = if let Some(um) = upper_mark
+        && visible_lines.len() < iso.writable_rows
+    {
+        let start = iso
+            .screen
+            .formatted_lines_count()
+            .saturating_sub(iso.writable_rows);
+        let to_insert = um.saturating_sub(start);
+        let shift = visible_lines.len();
+        let end = start
+            .saturating_add(to_insert)
+            .min(iso.screen.formatted_lines_count());
+
+        visible_lines.extend_text(
+            iso.screen.formatted_lines[start..end]
+                .iter()
+                .map(Into::into),
+        );
+        visible_lines.rotate_left(shift);
+        Some(start)
     } else {
         None
-    }
+    };
+
+    #[cfg(not(feature = "image"))]
+    return upper_mark.map(|um| (clamped_upper_mark.unwrap_or(um), visible_lines));
+    #[cfg(feature = "image")]
+    upper_mark.map(|um| (um, visible_lines))
+}
+
+#[cfg(feature = "image")]
+fn write_preview_rows_with_images<O: Write>(out: &mut O, lines: &[Cow<'_, str>]) -> crate::Result {
+    // Mirror `display::write_text_checked`: reset to the home position and clear
+    // stale content so the image preview doesn't leave artifacts behind. Text
+    // rows are already cropped by [`PreviewBuffer`]; image rows are written raw.
+    term::move_cursor(out, 0, 0, false)?;
+    term::clear_entire_screen(out, false)?;
+    display::write_raw_lines(out, lines, Some("\r"))
 }
 
 /// Runs the incremental search.
@@ -594,6 +830,24 @@ where
     // Restore the viewport the preview is anchored at, exactly as it looked
     // before the search prompt opened or before the last manual scroll.
     let reset_screen = |out: &mut O| -> crate::Result {
+        #[cfg(feature = "image")]
+        if !iso.screen.image_spans.is_empty() {
+            let line_count = iso.screen.formatted_lines_count();
+            let writable_rows = input.rows.saturating_sub(1);
+            let lower_mark = iso
+                .initial_upper_mark
+                .saturating_add(writable_rows.min(line_count));
+            let upper = if lower_mark > line_count {
+                line_count.saturating_sub(writable_rows)
+            } else {
+                iso.initial_upper_mark
+            };
+            let end = line_count.min(upper.saturating_add(writable_rows));
+            let mut buf = PreviewBuffer::with_capacity(end.saturating_sub(upper));
+            buf.crop = preview_crop(iso);
+            buf.extend_from_screen(iso, upper, end, None);
+            return write_preview_rows_with_images(out, &buf.lines);
+        }
         display::write_text_checked(
             out,
             &iso.screen.formatted_lines,
@@ -624,9 +878,14 @@ where
     };
 
     // Draw the incrementally searched lines from upper mark
+    #[cfg(feature = "image")]
+    if !iso.screen.image_spans.is_empty() {
+        write_preview_rows_with_images(out, &visible_lines.lines)?;
+        return Ok(Some(preview_upper_mark));
+    }
     display::write_text_checked(
         out,
-        &visible_lines,
+        &visible_lines.lines,
         0,
         input.rows,
         input.cols,
@@ -945,8 +1204,13 @@ pub(crate) fn fetch_input(
             Event::Resize(cols, rows) => {
                 ps.cols = usize::from(cols);
                 ps.rows = usize::from(rows);
+                #[cfg(feature = "image")]
+                {
+                    ps.screen.cell_size = crate::image::detect_cell_size();
+                }
                 input.set_dimensions(ps.rows, ps.cols);
                 ps.reformat_display();
+                anchor_upper_mark = anchor_upper_mark.min(ps.last_page_upper_mark());
                 let preview = redraw_search_screen(out, ps, &input, anchor_upper_mark)?;
                 ps.upper_mark = preview.unwrap_or(anchor_upper_mark);
             }
@@ -1550,6 +1814,189 @@ mod tests {
         let iso = super::IncrementalSearchOpts::from(&ps);
         let mark = super::run_incremental_search(&mut out, &input, iso, None, |_| false).unwrap();
         assert_eq!(mark, None);
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn incremental_preview_preserves_image_spans() {
+        use crate::image::{DynamicImage, Image, ImageProtocol};
+
+        let mut ps = crate::PagerState::new().unwrap();
+        ps.rows = 8;
+        ps.cols = 40;
+        ps.screen.line_wrapping = false;
+        ps.screen.image_protocol = ImageProtocol::Sixel;
+
+        let text = "header\n![alt](img.png)\nfooter target\n";
+        let start = text.find("![alt](img.png)").unwrap();
+        let end = start + "![alt](img.png)".len();
+        ps.screen.orig_text = text.to_string();
+        let mut data = DynamicImage::new_rgba8(80, 64);
+        if let Some(rgba) = data.as_mut_rgba8() {
+            for pixel in rgba.pixels_mut() {
+                pixel.0 = [200, 80, 40, 255];
+            }
+        }
+        ps.screen
+            .image_replacements
+            .push(crate::image::ImageReplacement::new(
+                start..end,
+                Image::new(data),
+            ));
+        ps.reformat_display();
+
+        // Full-image line text is skipped rather than matched as raw markdown.
+        let mut input = super::SearchInput::new(&ps);
+        input.string = "alt".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        let mut out = Vec::new();
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        assert_eq!(
+            super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap(),
+            None
+        );
+
+        // Matching before the image with line_wrapping=false preserves the Sixel row.
+        input.string = "header".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        out.clear();
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        assert_eq!(
+            super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap(),
+            Some(0)
+        );
+        let rendered = String::from_utf8(out.clone()).unwrap();
+        assert!(rendered.contains("\x1b7"));
+        assert!(rendered.contains("\x1b8"));
+
+        // Resetting screen from inside a Sixel span emits the top-clipped slice.
+        input.string = "header".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        out.clear();
+        let mut iso = super::IncrementalSearchOpts::from(&ps);
+        iso.initial_upper_mark = 2;
+        assert_eq!(
+            super::run_incremental_search(&mut out, &input, iso, None, |_| false).unwrap(),
+            None
+        );
+        let reset_rendered = String::from_utf8(out).unwrap();
+        assert!(reset_rendered.contains("\x1b7"));
+        assert!(reset_rendered.contains("\x1b8"));
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn incremental_preview_matches_text_sharing_a_line_with_an_image() {
+        use crate::image::{DynamicImage, Image, ImageProtocol};
+
+        let mut ps = crate::PagerState::new().unwrap();
+        ps.rows = 8;
+        ps.cols = 40;
+        ps.screen.line_wrapping = false;
+        ps.screen.image_protocol = ImageProtocol::Sixel;
+
+        let text = "see ![alt](img.png) target\n";
+        let start = text.find("![alt](img.png)").unwrap();
+        let end = start + "![alt](img.png)".len();
+        ps.screen.orig_text = text.to_string();
+        let mut data = DynamicImage::new_rgba8(80, 64);
+        if let Some(rgba) = data.as_mut_rgba8() {
+            for pixel in rgba.pixels_mut() {
+                pixel.0 = [10, 120, 200, 255];
+            }
+        }
+        ps.screen
+            .image_replacements
+            .push(crate::image::ImageReplacement::new(
+                start..end,
+                Image::new(data.clone()),
+            ));
+        ps.reformat_display();
+
+        // The image markdown itself is never matched as text.
+        let mut input = super::SearchInput::new(&ps);
+        input.string = "alt".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        let mut out = Vec::new();
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        assert_eq!(
+            super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap(),
+            None
+        );
+
+        // Text sharing the line with the image still anchors and highlights.
+        input.string = "target".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        out.clear();
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        let mark = super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
+        assert!(mark.is_some());
+        let rendered = String::from_utf8(out.clone()).unwrap();
+        assert!(rendered.contains("target"));
+        assert!(rendered.contains("\x1b[7m"));
+
+        // Line-number prefixes on mixed lines are not matched or highlighted.
+        let numbered_text = "0\nsee ![alt](2.png) target\n";
+        let num_start = numbered_text.find("![alt](2.png)").unwrap();
+        let num_end = num_start + "![alt](2.png)".len();
+        ps.screen.set_orig_text(numbered_text.to_string());
+        ps.screen
+            .image_replacements
+            .push(crate::image::ImageReplacement::new(
+                num_start..num_end,
+                Image::new(data.clone()),
+            ));
+        ps.line_numbers = crate::LineNumbers::AlwaysOn;
+        ps.reformat_display();
+        input.string = "2".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        out.clear();
+        let iso = super::IncrementalSearchOpts::from(&ps);
+        assert_eq!(
+            super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap(),
+            None
+        );
+
+        // EOF clamping with a Sixel span straddling the match emits one Sixel sequence
+        // and highlights matching context lines above the match.
+        let eof_text = "hit top\n![eof](eof.png) hit tail\nend\n";
+        let eof_start = eof_text.find("![eof](eof.png)").unwrap();
+        let eof_end = eof_start + "![eof](eof.png)".len();
+        ps.rows = 8;
+        ps.cols = 40;
+        ps.line_numbers = crate::LineNumbers::Disabled;
+        ps.screen.set_orig_text(eof_text.to_string());
+        ps.screen
+            .image_replacements
+            .push(crate::image::ImageReplacement::new(
+                eof_start..eof_end,
+                Image::new(data),
+            ));
+        ps.reformat_display();
+        input.string = "hit".to_string();
+        input.cursor = input.string.len();
+        input.rebuild_words();
+        input.rebuild_regex();
+        out.clear();
+        let mut iso = super::IncrementalSearchOpts::from(&ps);
+        iso.initial_upper_mark = 3;
+        let eof_mark = super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
+        assert_eq!(eof_mark, Some(0));
+        let eof_rendered = String::from_utf8(out).unwrap();
+        assert_eq!(eof_rendered.matches("\x1b7").count(), 1);
+        assert!(eof_rendered.contains("\x1b[7mhit\x1b[27m top"));
     }
 
     #[test]

@@ -110,6 +110,16 @@ impl Hash for EventWrapper {
 // HASHED EVENT REGISTER TYPE AND ITS APIs
 // ////////////////////////////////////////////////
 
+/// Gate an image action on an image being focused.
+#[cfg(feature = "image")]
+const fn image_input(ps: &PagerState, event: InputEvent) -> InputEvent {
+    if ps.focused_image.is_some() {
+        event
+    } else {
+        InputEvent::Ignore
+    }
+}
+
 /// A hash store for events and it's related callback
 ///
 /// Each item is a key value pair, where the key is a event and it's value is a callback. When a
@@ -291,6 +301,52 @@ where
                 role: KeyRole::None,
             },
         );
+    }
+
+    /// Add the key bindings that act on a focused image.
+    ///
+    /// These are not part of [`HashedEventRegister::default`]: an application
+    /// opts in by calling this on its register. `i` toggles image focus, `Esc`
+    /// leaves it (and clears a selection otherwise), `+`/`-` zoom, `r`/`R`
+    /// rotate and `=` resets the size of every image. The image keys do nothing
+    /// while no image is focused.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn add_image_keys(&mut self) {
+        self.add_described_key_events(&["i"], "focus image", |_, ps| {
+            if ps.focused_image.is_some() {
+                InputEvent::ExitImageFocus
+            } else {
+                InputEvent::FocusTopImage
+            }
+        });
+        self.add_described_key_events_checked(
+            &["esc"],
+            "clear selection",
+            |_, ps| {
+                if ps.focused_image.is_some() {
+                    InputEvent::ExitImageFocus
+                } else {
+                    InputEvent::ClearSelection
+                }
+            },
+            true,
+        );
+        self.add_described_key_events(&["+", "s-+"], "zoom in image", |_, ps| {
+            image_input(ps, InputEvent::ImageZoomIn)
+        });
+        self.add_described_key_events(&["dash"], "zoom out image", |_, ps| {
+            image_input(ps, InputEvent::ImageZoomOut)
+        });
+        self.add_described_key_events(&["="], "reset all image sizes", |_, ps| {
+            image_input(ps, InputEvent::ImageResetAll)
+        });
+        self.add_described_key_events(&["r"], "rotate image clockwise", |_, ps| {
+            image_input(ps, InputEvent::ImageRotateCw)
+        });
+        self.add_described_key_events(&["s-r", "R"], "rotate image counter-clockwise", |_, ps| {
+            image_input(ps, InputEvent::ImageRotateCcw)
+        });
     }
 
     /// Removes the currently active resize event callback
