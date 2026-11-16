@@ -279,7 +279,7 @@ pub enum LineNumbers {
 pub use crossterm::style::{Color, ContentStyle};
 
 impl LineNumbers {
-    const EXTRA_PADDING: usize = 5;
+    const EXTRA_PADDING: usize = 1;
     /// Returns `true` if `self` can be inverted (i.e, `!self != self`), see
     /// the documentation for the variants to know if they are invertible or
     /// not.

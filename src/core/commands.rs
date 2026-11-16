@@ -58,6 +58,7 @@ pub enum Command {
     // Screen output configurations
     LineWrapping(bool),
     SetLineNumbers(LineNumbers),
+    SetLineNumberPadding(usize),
     FollowOutput(bool),
     SetOutputSink(Box<dyn OutputSink>),
 
@@ -90,6 +91,7 @@ impl PartialEq for Command {
             (Self::SetSelectionHintStyle(d1), Self::SetSelectionHintStyle(d2)) => d1 == d2,
             (Self::LineWrapping(d1), Self::LineWrapping(d2)) => d1 == d2,
             (Self::SetLineNumbers(d1), Self::SetLineNumbers(d2)) => d1 == d2,
+            (Self::SetLineNumberPadding(d1), Self::SetLineNumberPadding(d2)) => d1 == d2,
             (Self::ShowPrompt(d1), Self::ShowPrompt(d2)) => d1 == d2,
             (Self::SetExitStrategy(d1), Self::SetExitStrategy(d2)) => d1 == d2,
             #[cfg(feature = "static_output")]
@@ -127,6 +129,7 @@ impl Debug for Command {
             Self::SetSelectionHint(text) => write!(f, "SetSelectionHint({text:?})"),
             Self::SetSelectionHintStyle(style) => write!(f, "SetSelectionHintStyle({style:?})"),
             Self::SetLineNumbers(ln) => write!(f, "SetLineNumbers({ln:?})"),
+            Self::SetLineNumberPadding(padding) => write!(f, "SetLineNumberPadding({padding})"),
             Self::LineWrapping(lw) => write!(f, "LineWrapping({lw:?})"),
             Self::SetExitStrategy(es) => write!(f, "SetExitStrategy({es:?})"),
             Self::SetInputClassifier(_) => write!(f, "SetInputClassifier"),

@@ -432,6 +432,7 @@ fn preview_line<'a>(
         iso.line_numbers,
         iso.cols,
         iso.screen.line_wrapping,
+        iso.screen.line_number_padding,
     );
 
     let mut formatted_rows = screen::format_search_rows(formatted_rows, Some(query))
@@ -603,6 +604,7 @@ where
             iso.initial_left_mark,
             iso.line_numbers,
             iso.screen.line_count(),
+            iso.screen.line_number_padding,
         )?;
         Ok(())
     };
@@ -632,6 +634,7 @@ where
         iso.initial_left_mark,
         iso.line_numbers,
         iso.screen.line_count(),
+        iso.screen.line_number_padding,
     )?;
 
     Ok(Some(preview_upper_mark))

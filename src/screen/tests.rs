@@ -14,6 +14,7 @@ mod unterminated {
             line_numbers: crate::LineNumbers::Disabled,
             prev_unterminated: 0,
             line_wrapping: true,
+            line_number_padding: crate::LineNumbers::EXTRA_PADDING,
         }
     }
 

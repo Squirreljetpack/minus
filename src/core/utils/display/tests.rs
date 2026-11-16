@@ -104,7 +104,7 @@ fn short_with_line_numbers() {
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
     assert_eq!(
-        "\r     1. A line\n\r     2. Another line\n",
+        "\r 1. A line\n\r 2. Another line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
     assert_eq!(pager.upper_mark, 0);
@@ -118,7 +118,7 @@ fn short_with_line_numbers() {
     // The number of lines is less than 'rows' so 'upper_mark' will be 0 even
     // if we set it to 1. This is done because everything can be displayed without problems.
     assert_eq!(
-        "\r     1. A line\n\r     2. Another line\n",
+        "\r 1. A line\n\r 2. Another line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
     assert_eq!(pager.upper_mark, 0);
@@ -139,7 +139,7 @@ fn long_with_line_numbers() {
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
     assert_eq!(
-        "\r     1. A line\n\r     2. Another line\n\r     3. Third line\n",
+        "\r 1. A line\n\r 2. Another line\n\r 3. Third line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
     assert_eq!(pager.upper_mark, 0);
@@ -151,7 +151,7 @@ fn long_with_line_numbers() {
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
     assert_eq!(
-        "\r     2. Another line\n\r     3. Third line\n\r     4. Fourth line\n",
+        "\r 2. Another line\n\r 3. Third line\n\r 4. Fourth line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
     assert_eq!(pager.upper_mark, 1);
@@ -164,7 +164,7 @@ fn long_with_line_numbers() {
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
     assert_eq!(
-        "\r     2. Another line\n\r     3. Third line\n\r     4. Fourth line\n",
+        "\r 2. Another line\n\r 3. Third line\n\r 4. Fourth line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
     assert_eq!(pager.upper_mark, 1);
@@ -192,8 +192,8 @@ fn big_line_numbers_are_padded() {
 
     // The padding should have inserted a space before the numbers that are less than 100.
     assert_eq!(
-        "\r      96. L95\n\r      97. L96\n\r      98. L97\n\r      99. L98\n\r     100. \
-         L99\n\r     101. L100\n\r     102. L101\n\r     103. L102\n\r     104. L103\n\r     105. L104\n",
+        "\r  96. L95\n\r  97. L96\n\r  98. L97\n\r  99. L98\n\r 100. \
+         L99\n\r 101. L100\n\r 102. L101\n\r 103. L102\n\r 104. L103\n\r 105. L104\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
     assert_eq!(pager.upper_mark, 95);
@@ -316,7 +316,7 @@ fn draw_short_with_line_numbers() {
     assert!(
         String::from_utf8(out)
             .expect("Should have written valid UTF-8")
-            .contains("\r     1. A line\n\r     2. Another line")
+            .contains("\r 1. A line\n\r 2. Another line")
     );
     assert_eq!(pager.upper_mark, 0);
 
@@ -330,7 +330,7 @@ fn draw_short_with_line_numbers() {
     assert!(
         String::from_utf8(out)
             .expect("Should have written valid UTF-8")
-            .contains("\r     1. A line\n\r     2. Another line")
+            .contains("\r 1. A line\n\r 2. Another line")
     );
     assert_eq!(pager.upper_mark, 0);
 }
@@ -352,7 +352,7 @@ fn draw_long_with_line_numbers() {
     assert!(
         String::from_utf8(out)
             .expect("Should have written valid UTF-8")
-            .contains("\r     1. A line\n\r     2. Another line")
+            .contains("\r 1. A line\n\r 2. Another line")
     );
     assert_eq!(pager.upper_mark, 0);
 
@@ -365,7 +365,7 @@ fn draw_long_with_line_numbers() {
     assert!(
         String::from_utf8(out)
             .expect("Should have written valid UTF-8")
-            .contains("\r     2. Another line\n\r     3. Third line")
+            .contains("\r 2. Another line\n\r 3. Third line")
     );
     assert_eq!(pager.upper_mark, 1);
 
@@ -379,7 +379,7 @@ fn draw_long_with_line_numbers() {
     assert!(
         String::from_utf8(out)
             .expect("Should have written valid UTF-8")
-            .contains("\r     3. Third line\n\r     4. Fourth line")
+            .contains("\r 3. Third line\n\r 4. Fourth line")
     );
     assert_eq!(pager.upper_mark, 2);
 }
@@ -407,7 +407,7 @@ fn draw_big_line_numbers_are_padded() {
     assert!(String::from_utf8(out)
         .expect("Should have written valid UTF-8")
         .contains(
-            "\r      96. L95\n\r      97. L96\n\r      98. L97\n\r      99. L98\n\r     100. L99\n\r     101. L100\n\r     102. L101\n\r     103. L102\n\r     104. L103",
+            "\r  96. L95\n\r  97. L96\n\r  98. L97\n\r  99. L98\n\r 100. L99\n\r 101. L100\n\r 102. L101\n\r 103. L102\n\r 104. L103",
         )
     );
     assert_eq!(pager.upper_mark, 95);
@@ -431,8 +431,25 @@ fn draw_wrapping_line_numbers() {
     assert!(draw_full(&mut out, &mut pager).is_ok());
 
     let written = String::from_utf8(out).expect("Should have written valid UTF-8");
-    let expected = "     2. Line 1: This is the\n\r        line who is 1\n\r     3. Line 2: This is the\n\r        line who is 2";
+    let expected =
+        " 2. Line 1: This is the line\n\r    who is 1\n\r 3. Line 2: This is the line\n\r    who is 2";
     assert!(written.contains(expected));
+}
+
+#[test]
+fn custom_line_number_padding() {
+    let mut out = Vec::new();
+    let mut pager = PagerState::new().unwrap();
+    pager.screen.orig_text = "A line\nAnother line".to_string();
+    pager.line_numbers = LineNumbers::Enabled;
+    pager.screen.line_number_padding = 0;
+    pager.reformat_display();
+
+    assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
+    assert_eq!(
+        "\r1. A line\n\r2. Another line\n",
+        String::from_utf8(out).expect("Should have written valid UTF-8")
+    );
 }
 
 #[test]
@@ -600,40 +617,52 @@ mod draw_for_change_tests {
 
 #[cfg(test)]
 mod horizontal_scroll_bounds_tests {
-    use super::super::get_horizontal_scroll_bounds;
+    use super::super::{crop_line_for_horizontal_scroll, get_horizontal_scroll_bounds};
 
     #[test]
     fn basic_bounds_no_line_numbers() {
         let line = "0123456789";
-        let bounds = get_horizontal_scroll_bounds(line, 5, 2, false, 10);
+        let bounds = get_horizontal_scroll_bounds(line, 5, 2, false, 10, 1);
         assert_eq!(bounds, (0, 2, 7));
     }
 
     #[test]
     fn basic_bounds_with_line_numbers() {
         let line = format!(
-            "{:5}{}10.{} 0123456789",
-            "",
+            " {}10.{} 0123456789",
             crossterm::style::Attribute::Bold,
             crossterm::style::Attribute::Reset
         );
 
-        let bounds = get_horizontal_scroll_bounds(&line, 5, 2, true, 10);
-        // left: (17, 19, 19)
-        assert_eq!(bounds, (17, 19, 19));
+        let bounds = get_horizontal_scroll_bounds(&line, 5, 2, true, 10, 1);
+        // prefix " \x1b[1m10.\x1b[0m " = 13 bytes (5 visible cols), cols = 5 -> 0 content cols
+        assert_eq!(bounds, (13, 15, 15));
     }
 
     #[test]
     fn non_ascii_bounds() {
         let line = "├── 0123456789";
-        let bounds = get_horizontal_scroll_bounds(line, 5, 1, false, 10);
-        assert_eq!(bounds, (0, 3, 6));
+        let bounds = get_horizontal_scroll_bounds(line, 5, 1, false, 10, 1);
+        assert_eq!(&line[bounds.1..bounds.2], "── 01");
     }
 
     #[test]
     fn overflow_bounds() {
         let line = "0123";
-        let bounds = get_horizontal_scroll_bounds(line, 10, 0, false, 10);
+        let bounds = get_horizontal_scroll_bounds(line, 10, 0, false, 10, 1);
         assert_eq!(bounds, (0, 0, 4));
+    }
+
+    #[test]
+    fn styled_horizontal_scroll() {
+        let line = "\x1b[38;2;255;0;0mHello \x1b[38;2;0;255;0mWorld\x1b[0m";
+        assert_eq!(
+            crop_line_for_horizontal_scroll(line, 8, 0, false, 1, 1),
+            "\x1b[38;2;255;0;0mHello \x1b[38;2;0;255;0mWo\x1b[0m"
+        );
+        assert_eq!(
+            crop_line_for_horizontal_scroll(line, 5, 6, false, 1, 1),
+            "\x1b[38;2;255;0;0m\x1b[38;2;0;255;0mWorld\x1b[0m"
+        );
     }
 }

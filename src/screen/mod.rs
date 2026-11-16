@@ -120,6 +120,8 @@ pub struct Screen {
     ///
     /// Its negation gives the state of whether horizontal scrolling is allowed.
     pub(crate) line_wrapping: bool,
+    /// Extra left padding for line numbers
+    pub(crate) line_number_padding: usize,
 }
 
 impl Screen {
@@ -186,6 +188,7 @@ impl Screen {
                 prev_unterminated: self.unterminated,
                 cols: cols.into(),
                 line_wrapping: self.line_wrapping,
+                line_number_padding: self.line_number_padding,
                 #[cfg(feature = "search")]
                 search_term,
             };
@@ -213,6 +216,7 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             line_wrapping: true,
+            line_number_padding: LineNumbers::EXTRA_PADDING,
             orig_text: String::with_capacity(100 * 1024),
             formatted_lines: Vec::with_capacity(500 * 1024),
             line_count: 0,
@@ -352,6 +356,8 @@ where
 
     /// Value of [`Screen::line_wrapping`]
     pub line_wrapping: bool,
+    /// Value of [`Screen::line_number_padding`]
+    pub line_number_padding: usize,
 }
 
 /// Contains the formatted rows along with some basic information about the text formatted
@@ -487,6 +493,7 @@ where
             opts.line_numbers,
             opts.cols,
             opts.line_wrapping,
+            opts.line_number_padding,
         );
 
         #[cfg(feature = "search")]
@@ -515,6 +522,7 @@ where
         opts.line_numbers,
         opts.cols,
         opts.line_wrapping,
+        opts.line_number_padding,
     );
     #[cfg(feature = "search")]
     let last_line = format_search_rows(last_line, opts.search_term);
@@ -558,6 +566,7 @@ pub(crate) fn format_line(
     show_line_numbers: LineNumbers,
     cols: usize,
     line_wrapping: bool,
+    line_number_padding: usize,
 ) -> impl Iterator<Item = FormattedRow<'_>> {
     assert!(
         !line.contains('\n'),
@@ -571,11 +580,11 @@ pub(crate) fn format_line(
     // NOTE: Only relevant when line numbers are active
     // Padding is the space that the actual line text will be shifted to accommodate for
     // line numbers. This is equal to:-
-    // LineNumbers::EXTRA_PADDING + len_line_number + 1 (for '.') + 1 (for 1 space)
+    // line_number_padding + len_line_number + 1 (for '.') + 1 (for 1 space)
     //
     // We reduce this from the number of available columns as this space cannot be used for
     // actual line display when wrapping the lines
-    let padding = len_line_number + LineNumbers::EXTRA_PADDING + 1;
+    let padding = len_line_number + line_number_padding + 1;
 
     // Wrap the line and return an iterator over all the rows
     let enumerated_rows = if line_wrapping {
@@ -665,6 +674,7 @@ pub(crate) fn format_lines_into(
     line_numbers: LineNumbers,
     cols: usize,
     line_wrapping: bool,
+    line_number_padding: usize,
     #[cfg(feature = "search")] search_term: Option<&regex::Regex>,
 ) -> FormatResult {
     let mut reusable_rows = ReusableRows::new(buffer);
@@ -680,6 +690,7 @@ pub(crate) fn format_lines_into(
         #[cfg(feature = "search")]
         search_term,
         line_wrapping,
+        line_number_padding,
     };
     let fr = format_text_block(format_opts);
     reusable_rows.finish();

@@ -359,6 +359,7 @@ impl PagerState {
             self.line_numbers,
             self.cols,
             self.screen.line_wrapping,
+            self.screen.line_number_padding,
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
         );
@@ -797,28 +798,21 @@ impl PagerState {
     }
 
     fn crop_row_for_horizontal_scroll<'a>(&self, row: &'a str) -> Cow<'a, str> {
-        let (first_end, second_start, second_end) = display::get_horizontal_scroll_bounds(
+        display::crop_line_for_horizontal_scroll(
             row,
             self.cols,
             self.left_mark,
             self.line_numbers.is_on(),
             self.screen.line_count(),
-        );
-
-        if self.left_mark < row.len() {
-            if self.line_numbers.is_on() {
-                format!("{}{}", &row[..first_end], &row[second_start..second_end]).into()
-            } else {
-                row[second_start..second_end].into()
-            }
-        } else {
-            Cow::Borrowed("")
-        }
+            self.screen.line_number_padding,
+        )
     }
 
     const fn line_number_padding(&self) -> usize {
         if self.line_numbers.is_on() {
-            minus_core::utils::digits(self.screen.line_count()) + LineNumbers::EXTRA_PADDING + 2
+            minus_core::utils::digits(self.screen.line_count())
+                + self.screen.line_number_padding
+                + 2
         } else {
             0
         }
@@ -882,7 +876,7 @@ impl PagerState {
     const fn wrapped_cols_available(&self) -> usize {
         if self.line_numbers.is_on() {
             let padding = minus_core::utils::digits(self.screen.line_count())
-                + LineNumbers::EXTRA_PADDING
+                + self.screen.line_number_padding
                 + 1;
             self.cols.saturating_sub(padding + 2)
         } else {

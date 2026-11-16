@@ -247,6 +247,7 @@ pub fn write_text_checked<L: Display + AsRef<str>>(
     left_mark: usize,
     line_numbers: LineNumbers,
     total_line_count: usize,
+    extra_padding: usize,
 ) -> Result<(), MinusError> {
     let line_count = lines.len();
 
@@ -277,6 +278,7 @@ pub fn write_text_checked<L: Display + AsRef<str>>(
         left_mark,
         line_numbers.is_on(),
         total_line_count,
+        extra_padding,
     )
 }
 
@@ -297,6 +299,7 @@ pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Resul
     write_raw_lines(out, &display_lines, Some("\r"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_lines<L: Display + AsRef<str>>(
     out: &mut impl Write,
     lines: &[L],
@@ -305,11 +308,20 @@ pub fn write_lines<L: Display + AsRef<str>>(
     left_mark: usize,
     line_numbers: bool,
     line_count: usize,
+    extra_padding: usize,
 ) -> crate::Result {
     if line_wrapping {
         write_raw_lines(out, lines, Some("\r"))
     } else {
-        write_lines_in_horizontal_scroll(out, lines, cols, left_mark, line_numbers, line_count)
+        write_lines_in_horizontal_scroll(
+            out,
+            lines,
+            cols,
+            left_mark,
+            line_numbers,
+            line_count,
+            extra_padding,
+        )
     }
 }
 
@@ -320,28 +332,95 @@ pub fn write_lines_in_horizontal_scroll<L: Display + AsRef<str>>(
     start: usize,
     line_numbers: bool,
     line_count: usize,
+    extra_padding: usize,
 ) -> crate::Result {
     for line in lines {
-        let line_str = line.as_ref();
-        let (first_end, second_start, second_end) =
-            get_horizontal_scroll_bounds(line_str, cols, start, line_numbers, line_count);
-
-        if start < line.as_ref().len() {
-            if line_numbers {
-                writeln!(
-                    out,
-                    "\r{}{}",
-                    &line_str[0..first_end],
-                    &line_str[second_start..second_end]
-                )?;
-            } else {
-                writeln!(out, "\r{}", &line_str[second_start..second_end])?;
-            }
-        } else {
-            writeln!(out, "\r")?;
-        }
+        let cropped = crop_line_for_horizontal_scroll(
+            line.as_ref(),
+            cols,
+            start,
+            line_numbers,
+            line_count,
+            extra_padding,
+        );
+        writeln!(out, "\r{cropped}")?;
     }
     Ok(())
+}
+
+fn csi_escape_len(bytes: &[u8], idx: usize) -> usize {
+    if bytes.get(idx) == Some(&b'\x1b') && bytes.get(idx + 1) == Some(&b'[') {
+        let mut end = idx + 2;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            end += 1;
+            if (0x40..=0x7e).contains(&byte) {
+                return end - idx;
+            }
+        }
+        return bytes.len() - idx;
+    }
+    0
+}
+
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    textwrap::core::display_width(ch.encode_utf8(&mut buf))
+}
+
+/// Crop a formatted row for horizontal scrolling by visible display columns,
+/// preserving the line number prefix and any active ANSI CSI styles.
+#[must_use]
+pub fn crop_line_for_horizontal_scroll(
+    line: &str,
+    cols: usize,
+    start: usize,
+    line_numbers: bool,
+    line_count: usize,
+    extra_padding: usize,
+) -> std::borrow::Cow<'_, str> {
+    let (first_end, second_start, second_end) =
+        get_horizontal_scroll_bounds(line, cols, start, line_numbers, line_count, extra_padding);
+
+    if start == 0 && second_end == line.len() && (!line_numbers || second_start == first_end) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+
+    let mut out = String::with_capacity(first_end + (second_end - second_start) + 4);
+    if line_numbers {
+        out.push_str(&line[..first_end]);
+    }
+
+    // Preserve any ANSI CSI sequences from the skipped content prefix so
+    // styles opened before `start` remain active.
+    let mut has_content_ansi = false;
+    if start > 0 && second_start > first_end {
+        let bytes = line.as_bytes();
+        let mut idx = first_end;
+        while idx < second_start {
+            let esc_len = csi_escape_len(bytes, idx);
+            if esc_len > 0 {
+                out.push_str(&line[idx..idx + esc_len]);
+                has_content_ansi = true;
+                idx += esc_len;
+            } else {
+                let ch = line[idx..].chars().next().unwrap();
+                idx += ch.len_utf8();
+            }
+        }
+    }
+
+    let visible_slice = &line[second_start..second_end];
+    if visible_slice.contains('\x1b') {
+        has_content_ansi = true;
+    }
+    out.push_str(visible_slice);
+
+    if has_content_ansi && second_end < line.len() {
+        out.push_str("\x1b[0m");
+    }
+
+    std::borrow::Cow::Owned(out)
 }
 
 #[must_use]
@@ -351,58 +430,72 @@ pub fn get_horizontal_scroll_bounds(
     start: usize,
     line_numbers: bool,
     line_count: usize,
+    extra_padding: usize,
 ) -> (usize, usize, usize) {
-    // Length of the bold+reset sequence that wraps the line numbers
-    let line_number_ascii_seq_len = if line_numbers { 8 } else { 0 };
     let line_number_padding = if line_numbers {
-        minus_core::utils::digits(line_count) + LineNumbers::EXTRA_PADDING + 2
+        minus_core::utils::digits(line_count) + extra_padding + 2
     } else {
         0
     };
-    let shifted_start = if line_numbers {
-        start + line_number_padding + line_number_ascii_seq_len
+
+    let bytes = line.as_bytes();
+    let mut byte_idx = 0;
+
+    // Skip the line number prefix by visible display width so ANSI sequences
+    // (present in non-test builds) and test builds are handled uniformly.
+    let first_end = if line_numbers {
+        let mut prefix_cols = 0;
+        while byte_idx < bytes.len() && prefix_cols < line_number_padding {
+            let esc_len = csi_escape_len(bytes, byte_idx);
+            if esc_len > 0 {
+                byte_idx += esc_len;
+                continue;
+            }
+            let ch = line[byte_idx..].chars().next().unwrap();
+            prefix_cols += char_display_width(ch);
+            byte_idx += ch.len_utf8();
+        }
+        byte_idx
     } else {
-        start
+        0
     };
 
-    let end = if line_numbers {
-        shifted_start
-            + cols
-                .saturating_sub(line_number_padding)
-                .min(line.len().saturating_sub(shifted_start))
-    } else {
-        shifted_start + cols.min(line.len().saturating_sub(shifted_start))
-    };
-
-    if line_numbers {
-        // make sure "line_number_padding + line_number_ascii_seq_len" not overflow
-        let first_end = (line_number_padding + line_number_ascii_seq_len).min(line.len());
-        // make sure "shifted_start" not downflow
-        let second_start = shifted_start.min(line.len());
-        // make sure end not overflow
-        let second_end = end.min(line.len());
-
-        // check char boundary, for example "▲" takes up 3 bytes,
-        // we must promise that second_start points to the first
-        // byte or the fourth byte;
-        let mut i = second_start;
-        while i < second_end && !line.is_char_boundary(i) {
-            i += 1;
+    // Skip `start` visible columns in the content.
+    let mut skipped_cols = 0;
+    while byte_idx < bytes.len() && skipped_cols < start {
+        let esc_len = csi_escape_len(bytes, byte_idx);
+        if esc_len > 0 {
+            byte_idx += esc_len;
+            continue;
         }
-        (first_end, i, second_end)
-    } else {
-        // make sure "shifted_start" not overflow
-        let resolved_start = shifted_start.min(line.len());
-        // make sure end not overflow
-        let resolved_end = end.min(line.len());
-
-        // check char boundary like above
-        let mut i = resolved_start;
-        while i < resolved_end && !line.is_char_boundary(i) {
-            i += 1;
-        }
-        (0, i, resolved_end)
+        let ch = line[byte_idx..].chars().next().unwrap();
+        skipped_cols += char_display_width(ch);
+        byte_idx += ch.len_utf8();
     }
+    let second_start = byte_idx;
+
+    // Take up to `available_cols` visible columns in the content.
+    let available_cols = cols.saturating_sub(line_number_padding);
+    let mut used_cols = 0;
+    if available_cols > 0 {
+        while byte_idx < bytes.len() {
+            let esc_len = csi_escape_len(bytes, byte_idx);
+            if esc_len > 0 {
+                byte_idx += esc_len;
+                continue;
+            }
+            let ch = line[byte_idx..].chars().next().unwrap();
+            let width = char_display_width(ch);
+            if used_cols + width > available_cols {
+                break;
+            }
+            used_cols += width;
+            byte_idx += ch.len_utf8();
+        }
+    }
+    let second_end = byte_idx;
+
+    (first_end, second_start, second_end)
 }
 
 /// Write lines to the the output

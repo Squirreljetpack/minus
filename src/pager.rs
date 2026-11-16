@@ -123,6 +123,18 @@ impl Pager {
         Ok(self.tx.send(Command::SetLineNumbers(l))?)
     }
 
+    /// Set the extra left padding for line numbers
+    ///
+    /// Defaults to `1`. Setting this to `0` aligns the widest line number flush
+    /// against the left edge.
+    ///
+    /// # Errors
+    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver
+    pub fn set_line_number_padding(&self, padding: usize) -> Result<(), MinusError> {
+        Ok(self.tx.send(Command::SetLineNumberPadding(padding))?)
+    }
+
     /// Set the text displayed at the bottom prompt
     ///
     /// # Panics

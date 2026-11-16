@@ -101,7 +101,7 @@ pub fn handle_event(
         Command::UserInput(InputEvent::UpdateLeftMark(lm)) if !p.screen.line_wrapping => {
             let padding = if p.line_numbers.is_on() {
                 crate::minus_core::utils::digits(p.screen.line_count())
-                    + crate::LineNumbers::EXTRA_PADDING
+                    + p.screen.line_number_padding
                     + 2
             } else {
                 0
@@ -377,6 +377,11 @@ pub fn handle_event(
         Command::SetLineNumbers(ln) => {
             p.line_numbers = ln;
             reformat_and_settle(p);
+            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        }
+        Command::SetLineNumberPadding(padding) => {
+            p.screen.line_number_padding = padding;
+            p.reformat_display();
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::SetExitStrategy(es) => {
