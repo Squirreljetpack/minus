@@ -1,6 +1,6 @@
 #[cfg(feature = "search")]
 use crate::SearchMode;
-use crate::{LineNumbers, PagerState, input::InputEvent, state::Selection};
+use crate::{input::InputEvent, state::Selection, LineNumbers, PagerState};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind,
 };
@@ -603,22 +603,18 @@ fn test_help_key() {
     assert!(reg_roles.screen.contains("quit"));
     assert!(reg_roles.screen.contains("help"));
     assert!(reg_roles.screen.contains("Ctrl-c, q or Alt-h"));
-    assert!(
-        reg_roles
-            .screen
-            .contains("-- Press Ctrl-c, q or Alt-h to return to pager --")
-    );
+    assert!(reg_roles
+        .screen
+        .contains("-- Press Ctrl-c, q or Alt-h to return to pager --"));
     assert_eq!(reg_roles.prompt, "HELP");
 
     // Descriptions-less register falls back to an explanatory screen
     let mut reg_empty = HashedEventRegister::with_default_hasher();
     reg_empty.add_key_events(&["x"], |_, _| InputEvent::Exit);
     let help_empty = reg_empty.help_text();
-    assert!(
-        help_empty
-            .screen
-            .contains("No keybindings carry descriptions")
-    );
+    assert!(help_empty
+        .screen
+        .contains("No keybindings carry descriptions"));
     assert_eq!(help_empty.prompt, "HELP");
 
     // The classifier trait presents the same content as the register
@@ -889,4 +885,46 @@ fn image_keys_toggle_focus_and_gate_on_it() {
     ] {
         assert_eq!(Some(expected), handle_input(ev, &pager));
     }
+}
+
+#[test]
+fn horizontal_mouse_scroll_is_opt_in() {
+    use crate::input::{HashedEventRegister, InputClassifier};
+    use crossterm::event::{MouseEvent, MouseEventKind};
+
+    let mut pager = PagerState::new().unwrap();
+    pager.left_mark = 10;
+
+    let scroll_left = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollLeft,
+        row: 0,
+        column: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    let scroll_right = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollRight,
+        row: 0,
+        column: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+
+    assert_eq!(
+        Some(InputEvent::Ignore),
+        handle_input(scroll_left.clone(), &pager)
+    );
+    assert_eq!(
+        Some(InputEvent::Ignore),
+        handle_input(scroll_right.clone(), &pager)
+    );
+
+    let mut reg = HashedEventRegister::default();
+    reg.add_horizontal_mouse_scroll();
+    assert_eq!(
+        Some(InputEvent::UpdateLeftMark(5)),
+        reg.classify_input(scroll_left, &pager)
+    );
+    assert_eq!(
+        Some(InputEvent::UpdateLeftMark(15)),
+        reg.classify_input(scroll_right, &pager)
+    );
 }

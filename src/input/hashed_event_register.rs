@@ -6,12 +6,12 @@
 
 use super::{InputClassifier, InputEvent};
 use crate::{
+    help::{fallback_screen, format_help_table_from_entries, format_key, return_hint, HelpText},
     PagerState,
-    help::{HelpText, fallback_screen, format_help_table_from_entries, format_key, return_hint},
 };
 use crossterm::event::{Event, MouseEvent};
 use std::{
-    borrow::Cow, collections::HashMap, collections::hash_map::RandomState, fmt::Write as _,
+    borrow::Cow, collections::hash_map::RandomState, collections::HashMap, fmt::Write as _,
     hash::BuildHasher, hash::Hash, sync::Arc,
 };
 
@@ -353,6 +353,17 @@ where
     pub fn remove_resize_event(&mut self) {
         self.events
             .remove(&EventWrapper::ExactMatchEvent(Event::Resize(0, 0)));
+    }
+
+    /// Bind horizontal mouse wheel events (`scroll:left` / `scroll:right`) to
+    /// pan horizontally by 5 columns (not included by default).
+    pub fn add_horizontal_mouse_scroll(&mut self) {
+        self.add_mouse_events(&["scroll:left"], |_, ps| {
+            InputEvent::UpdateLeftMark(ps.left_mark.saturating_sub(5))
+        });
+        self.add_mouse_events(&["scroll:right"], |_, ps| {
+            InputEvent::UpdateLeftMark(ps.left_mark.saturating_add(5))
+        });
     }
 }
 

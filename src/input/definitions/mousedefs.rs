@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::LazyLock};
 
-use super::{MODIFIERS, Token};
+use super::{Token, MODIFIERS};
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 static MOUSE_ACTIONS: LazyLock<HashMap<&str, MouseEventKind>> = LazyLock::new(|| {
@@ -21,6 +21,8 @@ static MOUSE_ACTIONS: LazyLock<HashMap<&str, MouseEventKind>> = LazyLock::new(||
     map.insert("move", MouseEventKind::Moved);
     map.insert("scroll:up", MouseEventKind::ScrollUp);
     map.insert("scroll:down", MouseEventKind::ScrollDown);
+    map.insert("scroll:left", MouseEventKind::ScrollLeft);
+    map.insert("scroll:right", MouseEventKind::ScrollRight);
 
     map
 });
@@ -139,6 +141,24 @@ mod tests {
             parse_mouse_event("scroll:up"),
             MouseEvent {
                 kind: MouseEventKind::ScrollUp,
+                modifiers: KeyModifiers::NONE,
+                row: 0,
+                column: 0,
+            }
+        );
+        assert_eq!(
+            parse_mouse_event("scroll:left"),
+            MouseEvent {
+                kind: MouseEventKind::ScrollLeft,
+                modifiers: KeyModifiers::NONE,
+                row: 0,
+                column: 0,
+            }
+        );
+        assert_eq!(
+            parse_mouse_event("scroll:right"),
+            MouseEvent {
+                kind: MouseEventKind::ScrollRight,
                 modifiers: KeyModifiers::NONE,
                 row: 0,
                 column: 0,
