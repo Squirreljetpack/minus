@@ -72,6 +72,8 @@ Add minus as a dependency in your `Cargo.toml` file and enable features as you l
 
 * If you want search support inside the pager, you need to enable the `search` feature
 
+* If you want to display images inline (Sixel, Kitty, iTerm2 or Unicode half-blocks), enable the `image` feature
+
 * The pager ships no clipboard code. To make selections copyable, register a copy binding that
 reads [`PagerState::extract_selection`](https://docs.rs/matchmaker-minus/latest/matchmaker_minus/state/struct.PagerState.html#method.extract_selection)
 and forwards the text to your clipboard of choice (arboard, OSC 52, `xclip`...).

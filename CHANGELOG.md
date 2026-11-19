@@ -1,6 +1,22 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
+## v5.7.204 [2026-11-19]
+### Added
+* Optional `image` feature for inline terminal images: `Pager::replace_with_image` swaps a UTF-8 byte range of the document for an `Image`, fitted to the viewport, sliced while scrolling and re-encoded when the terminal resizes
+* `Pager::set_image_protocol` selects the encoder: Sixel (default), Kitty, iTerm2 or Unicode half-blocks
+* `Image` presentation controls through `ImageSize`, `ImageAlign`, `ImageRotation` and zoom, applied by the pager before encoding
+* `Pager::set_image_focus` focuses the topmost visible image, and `HashedEventRegister::add_image_keys` adds the opt-in bindings that act on it: `i` focuses, `+`/`-` zoom, `=` resets every image, `r`/`R` rotate and `Esc` leaves focus
+* `PagerState::focused_image` reports the image those bindings act on
+* `Pager::set_line_number_padding` sets the extra columns reserved beside line numbers
+* `HashedEventRegister::add_horizontal_mouse_scroll` opts into panning by five columns on `scroll:left` and `scroll:right`
+* Ctrl+Left and Ctrl+Right scroll horizontally by half a screen
+
+### Changed
+* Line numbers reserve one column of padding by default instead of five
+* Horizontal scrolling measures visible width, so escape sequences and wide characters no longer offset the viewport
+* Text wrapping, formatting, search highlighting, scrolling and selection avoid repeated layout and allocation, and `textwrap` is no longer a dependency
+
 ## v5.7.203 [2026-11-13]
 ### Added
 * `Pager::set_help_prompt` and `HashedEventRegister::set_help_prompt` for customizing the help prompt; the pager-level value takes precedence
