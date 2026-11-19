@@ -664,4 +664,26 @@ mod horizontal_scroll_bounds_tests {
             "\x1b[38;2;255;0;0m\x1b[38;2;0;255;0mWorld\x1b[0m"
         );
     }
+
+    #[test]
+    fn wrap_line_handles_spaces_hyphens_ansi_and_wide_chars() {
+        use super::super::wrap_line;
+        fn wrap(s: &str, w: usize) -> Vec<&str> {
+            wrap_line(s, w).collect()
+        }
+
+        assert_eq!(wrap("", 10), vec![""]);
+        assert_eq!(wrap("   ", 10), vec![""]);
+        assert_eq!(wrap("hello   world  ", 10), vec!["hello", "world"]);
+        assert_eq!(wrap("   hello world", 5), vec!["", "hello", "world"]);
+        assert_eq!(wrap("hello-world", 6), vec!["hello-", "world"]);
+        assert_eq!(wrap("abcdefghi", 4), vec!["abcd", "efgh", "i"]);
+        assert_eq!(
+            wrap("\x1b[32mhello\x1b[0m world", 5),
+            vec!["\x1b[32mhello\x1b[0m", "world"]
+        );
+        assert_eq!(wrap("\x1b[31m界a", 1), vec!["\x1b[31m界", "a"]);
+        assert_eq!(wrap("a\u{0301}b", 1), vec!["a\u{0301}", "b"]);
+        assert_eq!(wrap("ab", 0), vec!["a", "b"]);
+    }
 }

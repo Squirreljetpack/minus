@@ -167,8 +167,15 @@ impl EncodedSixel {
         let pv = (sliced.len() * 6).min(visible_rows * cell_h);
 
         let (start, esc, end) = super::tmux_wrapping(self.tmux);
+        let bands_len: usize = sliced.iter().map(|b| b.len() + 1).sum();
         let mut out = String::with_capacity(
-            slice.prefix.len() + pad + bands.color_defs.len() + start.len() + end.len() + 64,
+            slice.prefix.len()
+                + pad
+                + bands.color_defs.len()
+                + bands_len
+                + start.len()
+                + end.len()
+                + 64,
         );
         out.push_str(slice.prefix);
         for _ in 0..pad {

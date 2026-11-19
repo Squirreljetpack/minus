@@ -1,6 +1,6 @@
 //! Halfblock (`ImageProtocol::Halfblocks`) encoding and row rendering.
 
-use std::{fmt::Write as _, sync::Arc};
+use std::sync::Arc;
 
 use super::{DynamicImage, SpanSlice, resize_for_box};
 
@@ -40,7 +40,7 @@ impl EncodedHalfblocks {
 
         let mut rows = Vec::with_capacity(row_count as usize);
         for cell_y in 0..row_count {
-            let mut line = String::new();
+            let mut line = String::with_capacity((pixels.width() as usize) * 24 + 4);
             for x in 0..pixels.width() {
                 push_cell(&mut line, &pixels, x, cell_y);
             }
@@ -110,21 +110,41 @@ fn push_cell(line: &mut String, pixels: &::image::RgbImage, x: u32, cell_y: u32)
     if bot_y < pixels.height() {
         let lower = pixels.get_pixel(x, bot_y).0;
         if upper == lower {
-            let _ = write!(line, "\x1b[48;2;{};{};{}m ", upper[0], upper[1], upper[2]);
+            line.push_str("\x1b[48;2;");
+            push_rgb(line, upper);
+            line.push_str("m ");
         } else {
-            let _ = write!(
-                line,
-                "\x1b[38;2;{};{};{};48;2;{};{};{}m\u{2580}",
-                upper[0], upper[1], upper[2], lower[0], lower[1], lower[2]
-            );
+            line.push_str("\x1b[38;2;");
+            push_rgb(line, upper);
+            line.push_str(";48;2;");
+            push_rgb(line, lower);
+            line.push_str("m\u{2580}");
         }
     } else {
-        let _ = write!(
-            line,
-            "\x1b[38;2;{};{};{};49m\u{2580}",
-            upper[0], upper[1], upper[2]
-        );
+        line.push_str("\x1b[38;2;");
+        push_rgb(line, upper);
+        line.push_str(";49m\u{2580}");
     }
+}
+
+/// Append `r;g;b` as decimal digits.
+fn push_rgb(line: &mut String, rgb: [u8; 3]) {
+    push_u8(line, rgb[0]);
+    line.push(';');
+    push_u8(line, rgb[1]);
+    line.push(';');
+    push_u8(line, rgb[2]);
+}
+
+/// Append the decimal digits of a single byte.
+fn push_u8(line: &mut String, n: u8) {
+    if n >= 100 {
+        line.push(char::from(b'0' + n / 100));
+    }
+    if n >= 10 {
+        line.push(char::from(b'0' + n / 10 % 10));
+    }
+    line.push(char::from(b'0' + n % 10));
 }
 
 #[cfg(test)]

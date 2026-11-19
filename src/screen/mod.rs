@@ -18,7 +18,7 @@ use std::{borrow::Cow, fmt};
 use std::sync::Arc;
 
 #[cfg(feature = "search")]
-use {crate::search, std::collections::BTreeSet};
+use crate::search;
 
 // |||||||||||||||||||||||||||||||||||||||||||||||||||||||
 //  TYPES TO BETTER DESCRIBE THE PURPOSE OF STRINGS
@@ -28,6 +28,32 @@ pub type Rows = Vec<String>;
 pub type Line<'a> = &'a str;
 pub type TextBlock<'a> = &'a str;
 pub type OwnedTextBlock = String;
+
+const SPACES: &str = "                                ";
+
+#[inline]
+fn push_spaces(out: &mut String, mut count: usize) {
+    while count > 0 {
+        let chunk = count.min(SPACES.len());
+        out.push_str(&SPACES[..chunk]);
+        count -= chunk;
+    }
+}
+
+#[inline]
+fn push_usize(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[pos..]).unwrap());
+}
 
 pub(crate) struct FormattedRow<'a> {
     pub(crate) row: Cow<'a, str>,
@@ -41,6 +67,48 @@ impl FormattedRow<'_> {
         &self.row
     }
 
+    fn estimated_len(&self) -> usize {
+        let prefix = if self.show_line_numbers {
+            self.padding + 10
+        } else {
+            0
+        };
+        prefix + self.row.len()
+    }
+
+    fn write_prefix(&self, out: &mut String) {
+        if !self.show_line_numbers {
+            return;
+        }
+
+        match self.line_number {
+            Some(line_number) => {
+                let line_number = line_number + 1;
+                let number_width = minus_core::utils::digits(line_number) + 1;
+                let left_padding = self.padding.saturating_sub(number_width);
+
+                push_spaces(out, left_padding);
+                if cfg!(not(test)) {
+                    out.push_str("\x1b[1m");
+                }
+                push_usize(out, line_number);
+                out.push('.');
+                if cfg!(not(test)) {
+                    out.push_str("\x1b[0m");
+                }
+                out.push(' ');
+            }
+            None => {
+                push_spaces(out, self.padding + 1);
+            }
+        }
+    }
+
+    fn write_into(&self, out: &mut String) {
+        self.write_prefix(out);
+        out.push_str(self.raw_row());
+    }
+
     fn fmt_prefix(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.show_line_numbers {
             return Ok(());
@@ -52,15 +120,11 @@ impl FormattedRow<'_> {
                 let number_width = minus_core::utils::digits(line_number) + 1;
                 let left_padding = self.padding.saturating_sub(number_width);
 
-                write!(f, "{:left_padding$}", "")?;
                 if cfg!(not(test)) {
-                    write!(f, "{}", crossterm::style::Attribute::Bold)?;
+                    write!(f, "{:left_padding$}\x1b[1m{line_number}.\x1b[0m ", "")
+                } else {
+                    write!(f, "{:left_padding$}{line_number}. ", "")
                 }
-                write!(f, "{line_number}.")?;
-                if cfg!(not(test)) {
-                    write!(f, "{}", crossterm::style::Attribute::Reset)?;
-                }
-                f.write_str(" ")
             }
             None => write!(f, "{:>width$} ", "", width = self.padding),
         }
@@ -176,13 +240,16 @@ impl Screen {
     }
 
     /// Insert the text into the []
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_screen_buf(
         &mut self,
         text: TextBlock,
         line_numbers: LineNumbers,
         cols: u16,
+        lines_to_row_map: &mut LinesRowMap,
         #[cfg(feature = "image")] rows: usize,
         #[cfg(feature = "search")] search_term: Option<&Regex>,
+        #[cfg(feature = "search")] search_idx: &mut Vec<usize>,
     ) -> FormatResult {
         // If the last line of self.screen.orig_text is not terminated by than the first line of
         // the incoming text is part of that line so we also need to take care of that.
@@ -200,13 +267,17 @@ impl Screen {
         //
         // `num_unterminated` is the current number of lines returned by [`self.make_append_str`]
         // that should be truncated from [`self.formatted_lines`] to update the last line
-        self.formatted_lines
-            .truncate(self.formatted_lines.len() - self.unterminated);
+        let reuse_start = self.formatted_lines.len() - self.unterminated;
+        if !clean_append {
+            lines_to_row_map.pop();
+        }
+        #[cfg(feature = "search")]
+        if self.unterminated > 0 && !search_idx.is_empty() {
+            search_idx.truncate(search_idx.partition_point(|&idx| idx < reuse_start));
+        }
         #[cfg(feature = "image")]
         {
-            let truncated_len = self.formatted_lines.len();
-            self.image_spans
-                .retain(|span| span.end_row <= truncated_len);
+            self.image_spans.retain(|span| span.end_row <= reuse_start);
         }
 
         #[cfg_attr(not(feature = "image"), allow(unused_mut))]
@@ -222,8 +293,10 @@ impl Screen {
                 .len()
                 .saturating_sub(attachment.map_or(0, str::len));
 
+            let mut reusable_rows =
+                ReusableRows::with_offset(&mut self.formatted_lines, reuse_start);
             let append_opts = FormatOpts {
-                buffer: &mut self.formatted_lines,
+                buffer: &mut reusable_rows,
                 text,
                 attachment,
                 line_numbers,
@@ -244,7 +317,14 @@ impl Screen {
                     cell_size: self.cell_size,
                 },
             };
-            format_text_block(append_opts)
+            let props = format_text_block_into(
+                append_opts,
+                lines_to_row_map,
+                #[cfg(feature = "search")]
+                search_idx,
+            );
+            reusable_rows.finish();
+            props
         };
         self.orig_text.push_str(text);
         #[cfg(feature = "image")]
@@ -272,8 +352,8 @@ impl Default for Screen {
         Self {
             line_wrapping: true,
             line_number_padding: LineNumbers::EXTRA_PADDING,
-            orig_text: String::with_capacity(100 * 1024),
-            formatted_lines: Vec::with_capacity(500 * 1024),
+            orig_text: String::new(),
+            formatted_lines: Vec::new(),
             line_count: 0,
             max_line_length: 0,
             unterminated: 0,
@@ -338,6 +418,19 @@ pub(crate) trait AppendableBuffer {
     fn push_fmt<D>(&mut self, row: D)
     where
         D: fmt::Display;
+
+    fn push_str(&mut self, row: &str) {
+        self.push_fmt(row);
+    }
+
+    fn push_row(&mut self, cap: usize, f: impl FnOnce(&mut String));
+
+    /// Reserve room for roughly `additional` rows.
+    ///
+    /// The caller passes a density estimate for the text it is about to
+    /// format, so capacity grows with the document instead of being paid up
+    /// front by every [`Screen`].
+    fn reserve_rows(&mut self, additional: usize);
 }
 
 impl AppendableBuffer for Rows {
@@ -347,6 +440,20 @@ impl AppendableBuffer for Rows {
     {
         self.push(row.to_string());
     }
+
+    fn push_str(&mut self, row: &str) {
+        self.push(row.to_owned());
+    }
+
+    fn push_row(&mut self, cap: usize, f: impl FnOnce(&mut String)) {
+        let mut s = String::with_capacity(cap);
+        f(&mut s);
+        self.push(s);
+    }
+
+    fn reserve_rows(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
 }
 
 impl AppendableBuffer for &mut Rows {
@@ -355,6 +462,20 @@ impl AppendableBuffer for &mut Rows {
         D: fmt::Display,
     {
         self.push(row.to_string());
+    }
+
+    fn push_str(&mut self, row: &str) {
+        self.push(row.to_owned());
+    }
+
+    fn push_row(&mut self, cap: usize, f: impl FnOnce(&mut String)) {
+        let mut s = String::with_capacity(cap);
+        f(&mut s);
+        self.push(s);
+    }
+
+    fn reserve_rows(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
@@ -366,6 +487,10 @@ pub(crate) struct ReusableRows<'a> {
 impl<'a> ReusableRows<'a> {
     pub(crate) const fn new(rows: &'a mut Rows) -> Self {
         Self { rows, used: 0 }
+    }
+
+    pub(crate) const fn with_offset(rows: &'a mut Rows, used: usize) -> Self {
+        Self { rows, used }
     }
 
     pub(crate) fn finish(self) {
@@ -386,6 +511,35 @@ impl AppendableBuffer for &mut ReusableRows<'_> {
         slot.clear();
         fmt::write(slot, format_args!("{row}")).unwrap();
         self.used += 1;
+    }
+
+    fn push_str(&mut self, row: &str) {
+        if self.used == self.rows.len() {
+            self.rows.push(row.to_owned());
+        } else {
+            let slot = &mut self.rows[self.used];
+            slot.clear();
+            slot.push_str(row);
+        }
+        self.used += 1;
+    }
+
+    fn push_row(&mut self, cap: usize, f: impl FnOnce(&mut String)) {
+        if self.used == self.rows.len() {
+            let mut s = String::with_capacity(cap);
+            f(&mut s);
+            self.rows.push(s);
+        } else {
+            let slot = &mut self.rows[self.used];
+            slot.clear();
+            f(slot);
+        }
+        self.used += 1;
+    }
+
+    fn reserve_rows(&mut self, additional: usize) {
+        let reusable = self.rows.len().saturating_sub(self.used);
+        self.rows.reserve(additional.saturating_sub(reusable));
     }
 }
 
@@ -456,14 +610,8 @@ pub(crate) struct FormatResult {
     pub rows_formatted: usize,
     /// Number of rows that are unterminated
     pub num_unterminated: usize,
-    /// If search is active, this contains the indices where search matches in the incoming text have been found
-    #[cfg(feature = "search")]
-    pub append_search_idx: BTreeSet<usize>,
-    /// Map of where first row of each line is placed inside in [`Screen::formatted_lines`]
-    pub lines_to_row_map: LinesRowMap,
     /// The length of longest line encountered in the formatted text block
     pub max_line_length: usize,
-    pub clean_append: bool,
     /// Encoded image spans generated while formatting this text block
     #[cfg(feature = "image")]
     pub image_spans: Vec<FormattedImageSpan>,
@@ -485,7 +633,7 @@ where
     #[cfg(feature = "search")]
     search_term: Option<&'a Regex>,
     #[cfg(feature = "search")]
-    append_search_idx: &'a mut BTreeSet<usize>,
+    append_search_idx: &'a mut Vec<usize>,
     #[cfg(feature = "image")]
     rows: usize,
     #[cfg(feature = "image")]
@@ -620,17 +768,19 @@ fn emit_text_segment<B: AppendableBuffer>(
     );
 
     #[cfg(feature = "search")]
-    let rows = format_search_rows(rows, ctx.search_term);
-
-    #[cfg(feature = "search")]
-    let added = collect_rows(
-        ctx.buffer,
-        rows,
-        *formatted_row_count,
-        ctx.append_search_idx,
-    );
+    let added = if let Some(search_term) = ctx.search_term {
+        collect_search_rows(
+            ctx.buffer,
+            rows,
+            search_term,
+            *formatted_row_count,
+            ctx.append_search_idx,
+        )
+    } else {
+        collect_plain_rows(ctx.buffer, rows)
+    };
     #[cfg(not(feature = "search"))]
-    let added = collect_rows(ctx.buffer, rows);
+    let added = collect_plain_rows(ctx.buffer, rows);
 
     *formatted_row_count += added;
     added
@@ -809,9 +959,30 @@ fn emit_logical_line<B: AppendableBuffer>(
     emit_text_segment(ctx, line, line_number, true, formatted_row_count)
 }
 
-/// Makes the text that will be displayed.
+#[cfg(test)]
+pub(crate) fn format_text_block<B>(opts: FormatOpts<'_, B>) -> FormatResult
+where
+    B: AppendableBuffer,
+{
+    let mut lines_to_row_map = LinesRowMap::new();
+    #[cfg(feature = "search")]
+    let mut search_idx = Vec::new();
+    format_text_block_into(
+        opts,
+        &mut lines_to_row_map,
+        #[cfg(feature = "search")]
+        &mut search_idx,
+    )
+}
+
+/// Makes the text that will be displayed, appending row-map and search-index entries
+/// directly into the caller's buffers.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn format_text_block<B>(mut opts: FormatOpts<'_, B>) -> FormatResult
+pub(crate) fn format_text_block_into<B>(
+    mut opts: FormatOpts<'_, B>,
+    lines_to_row_map: &mut LinesRowMap,
+    #[cfg(feature = "search")] search_idx: &mut Vec<usize>,
+) -> FormatResult
 where
     B: AppendableBuffer,
 {
@@ -824,43 +995,47 @@ where
         s.push_str(attached_text);
         s.push_str(opts.text);
 
-        s
+        Cow::Owned(s)
     } else {
-        opts.text.to_string()
+        Cow::Borrowed(opts.text)
     };
 
     let base_ptr = to_format.as_ptr() as usize;
-    let lines = to_format
-        .lines()
-        .enumerate()
-        .collect::<Vec<(usize, &str)>>();
-
-    let to_format_size = lines.len();
+    let (map_reserve, line_number_digits) = if opts.line_numbers.is_on() {
+        let to_format_size = if to_format.is_empty() {
+            0
+        } else {
+            to_format.bytes().filter(|&b| b == b'\n').count()
+                + usize::from(!to_format.ends_with('\n'))
+        };
+        (
+            to_format_size,
+            minus_core::utils::digits(opts.lines_count + to_format_size),
+        )
+    } else {
+        (to_format.len() / 64, 1)
+    };
 
     let mut fr = FormatResult {
-        lines_formatted: to_format_size,
+        lines_formatted: 0,
         rows_formatted: 0,
         num_unterminated: opts.prev_unterminated,
-        #[cfg(feature = "search")]
-        append_search_idx: BTreeSet::new(),
-        lines_to_row_map: LinesRowMap::new(),
         max_line_length: 0,
-        clean_append: opts.attachment.is_none(),
         #[cfg(feature = "image")]
         image_spans: Vec::new(),
         #[cfg(feature = "image")]
         has_images: false,
     };
 
-    let line_number_digits = minus_core::utils::digits(opts.lines_count + to_format_size);
-
     // Return if we have nothing to format
-    if lines.is_empty() {
+    if to_format.is_empty() {
         return fr;
     }
 
+    lines_to_row_map.reserve(map_reserve);
+    opts.buffer.reserve_rows(map_reserve);
+
     let mut formatted_row_count = opts.formatted_lines_count;
-    let last_idx = lines.len() - 1;
     let mut last_line_rows = 0;
 
     #[cfg(feature = "image")]
@@ -881,7 +1056,7 @@ where
             #[cfg(feature = "search")]
             search_term: opts.search_term,
             #[cfg(feature = "search")]
-            append_search_idx: &mut fr.append_search_idx,
+            append_search_idx: search_idx,
             #[cfg(feature = "image")]
             rows: opts.image.rows,
             #[cfg(feature = "image")]
@@ -905,20 +1080,18 @@ where
         #[cfg(not(feature = "image"))]
         let byte_offset = 0usize;
 
-        for (idx, line) in lines {
-            fr.lines_to_row_map.insert(formatted_row_count, true);
+        for (idx, line) in to_format.lines().enumerate() {
+            fr.lines_formatted = idx + 1;
+            lines_to_row_map.insert(formatted_row_count, true);
             fr.max_line_length = fr.max_line_length.max(line.len());
             let rel_start = (line.as_ptr() as usize).saturating_sub(base_ptr);
-            let rows_added = emit_logical_line(
+            last_line_rows = emit_logical_line(
                 &mut ctx,
                 line,
                 byte_offset + rel_start,
                 opts.lines_count + idx,
                 &mut formatted_row_count,
             );
-            if idx == last_idx {
-                last_line_rows = rows_added;
-            }
         }
     }
 
@@ -979,6 +1152,23 @@ const fn prefix_geometry(
     (line_numbers, padding, cols_avail)
 }
 
+enum RowIter<'a> {
+    Single(std::iter::Once<&'a str>),
+    Wrapped(minus_core::utils::display::WrapLines<'a>),
+}
+
+impl<'a> Iterator for RowIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(iter) => iter.next(),
+            Self::Wrapped(iter) => iter.next(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_line_with_prefix(
     line: Line<'_>,
@@ -1006,16 +1196,17 @@ fn format_line_with_prefix(
     );
 
     // Wrap the line and return an iterator over all the rows
-    let enumerated_rows = if line_wrapping {
-        textwrap::wrap(line, cols_avail)
+    let enumerated_rows = if !line_wrapping {
+        RowIter::Single(std::iter::once(line))
+    } else if cols_avail > 0 && line.len() <= cols_avail {
+        RowIter::Single(std::iter::once(line.trim_end_matches(' ')))
     } else {
-        vec![Cow::from(line)]
+        RowIter::Wrapped(minus_core::utils::display::wrap_line(line, cols_avail))
     }
-    .into_iter()
     .enumerate();
 
     enumerated_rows.map(move |(i, row)| FormattedRow {
-        row,
+        row: Cow::Borrowed(row),
         show_line_numbers: line_numbers,
         line_number: if line_numbers && show_first_line_number && i == 0 {
             Some(line_number)
@@ -1045,38 +1236,58 @@ pub(crate) fn format_search_rows<'a>(
 }
 
 #[cfg(feature = "search")]
-fn collect_rows<B, I, D>(
+fn collect_search_rows<'a, B, I>(
     buffer: &mut B,
     rows: I,
+    search_term: &Regex,
     formatted_idx: usize,
-    search_idx: &mut BTreeSet<usize>,
+    search_idx: &mut Vec<usize>,
 ) -> usize
 where
     B: AppendableBuffer,
-    I: IntoIterator<Item = (D, bool)>,
-    D: fmt::Display,
+    I: IntoIterator<Item = FormattedRow<'a>>,
 {
     let mut row_count = 0;
-    for (wrap_idx, (row, is_match)) in rows.into_iter().enumerate() {
+    for (wrap_idx, row) in rows.into_iter().enumerate() {
+        let raw = row.raw_row();
+        // ANSI rows need the cheap `is_match` check to skip stripping escapes
+        // from rows without a match. Plain rows highlight and detect the match
+        // in a single regex pass.
+        let is_match = if search::has_ansi_escape(raw) && !search_term.is_match(raw) {
+            if row.show_line_numbers {
+                buffer.push_row(row.estimated_len(), |out| row.write_into(out));
+            } else {
+                buffer.push_str(raw);
+            }
+            false
+        } else {
+            let mut matched = false;
+            buffer.push_row(row.estimated_len() + 16, |out| {
+                row.write_prefix(out);
+                matched = search::write_highlighted_matches(out, raw, search_term, false);
+            });
+            matched
+        };
         if is_match {
-            search_idx.insert(formatted_idx + wrap_idx);
+            search_idx.push(formatted_idx + wrap_idx);
         }
-        buffer.push_fmt(row);
         row_count = wrap_idx + 1;
     }
     row_count
 }
 
-#[cfg(not(feature = "search"))]
-fn collect_rows<B, I, D>(buffer: &mut B, rows: I) -> usize
+fn collect_plain_rows<'a, B, I>(buffer: &mut B, rows: I) -> usize
 where
     B: AppendableBuffer,
-    I: IntoIterator<Item = D>,
-    D: fmt::Display,
+    I: IntoIterator<Item = FormattedRow<'a>>,
 {
     let mut row_count = 0;
     for row in rows {
-        buffer.push_fmt(row);
+        if row.show_line_numbers {
+            buffer.push_row(row.estimated_len(), |out| row.write_into(out));
+        } else {
+            buffer.push_str(row.raw_row());
+        }
         row_count += 1;
     }
     row_count
@@ -1090,9 +1301,15 @@ pub(crate) fn format_lines_into(
     cols: usize,
     line_wrapping: bool,
     line_number_padding: usize,
+    lines_to_row_map: &mut LinesRowMap,
     #[cfg(feature = "search")] search_term: Option<&regex::Regex>,
+    #[cfg(feature = "search")] search_idx: &mut Vec<usize>,
     #[cfg(feature = "image")] image: ImageFormatArgs<'_>,
 ) -> FormatResult {
+    lines_to_row_map.clear();
+    #[cfg(feature = "search")]
+    search_idx.clear();
+
     let mut reusable_rows = ReusableRows::new(buffer);
     let format_opts = FormatOpts {
         buffer: &mut reusable_rows,
@@ -1110,7 +1327,12 @@ pub(crate) fn format_lines_into(
         #[cfg(feature = "image")]
         image,
     };
-    let fr = format_text_block(format_opts);
+    let fr = format_text_block_into(
+        format_opts,
+        lines_to_row_map,
+        #[cfg(feature = "search")]
+        search_idx,
+    );
     reusable_rows.finish();
     fr
 }

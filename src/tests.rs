@@ -261,6 +261,46 @@ mod pager_append_str {
     }
 }
 
+// The search index is a sorted vector, so appends that reflow the last
+// unterminated line must keep it ordered and free of stale rows.
+#[cfg(feature = "search")]
+mod search_idx_ordering {
+    use crate::PagerState;
+    use regex::Regex;
+
+    #[test]
+    #[allow(clippy::trivial_regex)]
+    fn unterminated_appends_keep_the_index_sorted() {
+        let mut ps = PagerState::new().unwrap();
+        ps.cols = 40;
+        ps.rows = 10;
+        ps.search_state.search_term = Some(Regex::new("hit").unwrap());
+
+        for chunk in [
+            "hit one\nhit two ",
+            "hit three\n",
+            "hit fo",
+            "ur\n",
+            "no match\n",
+        ] {
+            ps.append_str(chunk);
+        }
+
+        let search_idx = &ps.search_state.search_idx;
+        assert!(
+            search_idx.windows(2).all(|pair| pair[0] < pair[1]),
+            "not strictly ascending: {search_idx:?}"
+        );
+        assert_eq!(*search_idx, [0, 1, 2]);
+        for &row in search_idx {
+            assert!(
+                ps.screen.formatted_lines[row].contains("hit"),
+                "row {row} does not match"
+            );
+        }
+    }
+}
+
 // Test exit callbacks function
 #[cfg(feature = "dynamic_output")]
 #[test]

@@ -6,7 +6,12 @@ use crossterm::{
     terminal::{Clear, ClearType},
 };
 
-use std::{cmp::Ordering, convert::TryInto, fmt::Display, io::Write};
+use std::{
+    cmp::Ordering,
+    convert::TryInto,
+    fmt::{Display, Write as _},
+    io::Write,
+};
 
 use super::term;
 use crate::{LineNumbers, PagerState, error::MinusError, minus_core};
@@ -344,6 +349,7 @@ pub fn write_lines_in_horizontal_scroll<L: Display + AsRef<str>>(
     line_count: usize,
     extra_padding: usize,
 ) -> crate::Result {
+    let mut buf = String::new();
     for line in lines {
         let cropped = crop_line_for_horizontal_scroll(
             line.as_ref(),
@@ -353,12 +359,15 @@ pub fn write_lines_in_horizontal_scroll<L: Display + AsRef<str>>(
             line_count,
             extra_padding,
         );
-        writeln!(out, "\r{cropped}")?;
+        buf.push('\r');
+        buf.push_str(&cropped);
+        buf.push('\n');
     }
+    out.write_all(buf.as_bytes())?;
     Ok(())
 }
 
-fn csi_escape_len(bytes: &[u8], idx: usize) -> usize {
+pub fn csi_escape_len(bytes: &[u8], idx: usize) -> usize {
     if bytes.get(idx) == Some(&b'\x1b') && bytes.get(idx + 1) == Some(&b'[') {
         let mut end = idx + 2;
         while end < bytes.len() {
@@ -374,8 +383,127 @@ fn csi_escape_len(bytes: &[u8], idx: usize) -> usize {
 }
 
 fn char_display_width(ch: char) -> usize {
-    let mut buf = [0u8; 4];
-    textwrap::core::display_width(ch.encode_utf8(&mut buf))
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+/// Zero-allocation greedy word-wrapping iterator over a single line (no `\n`),
+/// respecting visible display widths and ANSI CSI escape sequences.
+pub struct WrapLines<'a> {
+    rest: &'a str,
+    width: usize,
+    done: bool,
+}
+
+impl<'a> WrapLines<'a> {
+    pub fn new(line: &'a str, width: usize) -> Self {
+        Self {
+            rest: line.trim_end_matches(' '),
+            width,
+            done: false,
+        }
+    }
+}
+
+impl<'a> Iterator for WrapLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if self.rest.is_empty() {
+            self.done = true;
+            return Some("");
+        }
+        if self.width > 0 && self.rest.len() <= self.width {
+            self.done = true;
+            return Some(self.rest);
+        }
+
+        let bytes = self.rest.as_bytes();
+        let mut byte_idx = 0;
+        let mut col = 0;
+        // `(end_of_current_row, start_of_next_row)` at the latest valid break opportunity.
+        let mut last_break: Option<(usize, usize)> = None;
+        let mut prev_was_non_space = false;
+
+        while byte_idx < bytes.len() {
+            let b = bytes[byte_idx];
+            if b == b' ' {
+                let space_start = byte_idx;
+                let mut space_end = byte_idx + 1;
+                while space_end < bytes.len() && bytes[space_end] == b' ' {
+                    space_end += 1;
+                }
+                last_break = Some((space_start, space_end));
+                let space_len = space_end - space_start;
+                if col + space_len > self.width {
+                    break;
+                }
+                col += space_len;
+                byte_idx = space_end;
+                prev_was_non_space = false;
+                continue;
+            }
+
+            if (0x21..0x7f).contains(&b) {
+                if col > 0 && col + 1 > self.width {
+                    break;
+                }
+                col += 1;
+                byte_idx += 1;
+                if b == b'-'
+                    && prev_was_non_space
+                    && byte_idx < bytes.len()
+                    && !matches!(bytes[byte_idx], b' ' | b'-')
+                {
+                    last_break = Some((byte_idx, byte_idx));
+                }
+                prev_was_non_space = true;
+                continue;
+            }
+
+            if b == b'\x1b' {
+                let esc_len = csi_escape_len(bytes, byte_idx);
+                if esc_len > 0 {
+                    byte_idx += esc_len;
+                    continue;
+                }
+            }
+
+            let ch = self.rest[byte_idx..].chars().next().unwrap();
+            let ch_width = char_display_width(ch);
+            if col > 0 && ch_width > 0 && col + ch_width > self.width {
+                break;
+            }
+            col += ch_width;
+            byte_idx += ch.len_utf8();
+            prev_was_non_space = true;
+        }
+
+        if byte_idx >= bytes.len() {
+            self.done = true;
+            return Some(self.rest);
+        }
+
+        let (row, next_rest) = if let Some((end, next)) = last_break {
+            (&self.rest[..end], &self.rest[next..])
+        } else {
+            (&self.rest[..byte_idx], &self.rest[byte_idx..])
+        };
+
+        self.rest = next_rest;
+        if self.rest.is_empty() {
+            self.done = true;
+        }
+        Some(row)
+    }
+}
+
+/// Wrap a single line (without `\n`) to `width` display columns without allocating.
+#[must_use]
+pub fn wrap_line(line: &str, width: usize) -> WrapLines<'_> {
+    WrapLines::new(line, width)
 }
 
 /// Crop a formatted row for horizontal scrolling by visible display columns,
@@ -407,15 +535,15 @@ pub fn crop_line_for_horizontal_scroll(
     if start > 0 && second_start > first_end {
         let bytes = line.as_bytes();
         let mut idx = first_end;
-        while idx < second_start {
+        while let Some(rel) = line[idx..second_start].find('\x1b') {
+            idx += rel;
             let esc_len = csi_escape_len(bytes, idx);
             if esc_len > 0 {
                 out.push_str(&line[idx..idx + esc_len]);
                 has_content_ansi = true;
                 idx += esc_len;
             } else {
-                let ch = line[idx..].chars().next().unwrap();
-                idx += ch.len_utf8();
+                idx += 1;
             }
         }
     }
@@ -462,15 +590,26 @@ pub fn line_number_prefix_end(
     let bytes = line.as_bytes();
     let mut byte_idx = 0;
     let mut prefix_cols = 0;
-    while byte_idx < bytes.len() && prefix_cols < prefix_width {
-        let esc_len = csi_escape_len(bytes, byte_idx);
-        if esc_len > 0 {
-            byte_idx += esc_len;
-            continue;
+    'outer: while byte_idx < bytes.len() && prefix_cols < prefix_width {
+        for ch in line[byte_idx..].chars() {
+            if ch == '\x1b' {
+                let esc_len = csi_escape_len(bytes, byte_idx);
+                if esc_len > 0 {
+                    byte_idx += esc_len;
+                    continue 'outer;
+                }
+            }
+            byte_idx += ch.len_utf8();
+            prefix_cols += if (0x20..0x7f).contains(&(ch as u32)) {
+                1
+            } else {
+                char_display_width(ch)
+            };
+            if prefix_cols >= prefix_width {
+                break 'outer;
+            }
         }
-        let ch = line[byte_idx..].chars().next().unwrap();
-        prefix_cols += char_display_width(ch);
-        byte_idx += ch.len_utf8();
+        break;
     }
     byte_idx
 }
@@ -494,15 +633,26 @@ pub fn get_horizontal_scroll_bounds(
 
     // Skip `start` visible columns in the content.
     let mut skipped_cols = 0;
-    while byte_idx < bytes.len() && skipped_cols < start {
-        let esc_len = csi_escape_len(bytes, byte_idx);
-        if esc_len > 0 {
-            byte_idx += esc_len;
-            continue;
+    'skip: while byte_idx < bytes.len() && skipped_cols < start {
+        for ch in line[byte_idx..].chars() {
+            if ch == '\x1b' {
+                let esc_len = csi_escape_len(bytes, byte_idx);
+                if esc_len > 0 {
+                    byte_idx += esc_len;
+                    continue 'skip;
+                }
+            }
+            byte_idx += ch.len_utf8();
+            skipped_cols += if (0x20..0x7f).contains(&(ch as u32)) {
+                1
+            } else {
+                char_display_width(ch)
+            };
+            if skipped_cols >= start {
+                break 'skip;
+            }
         }
-        let ch = line[byte_idx..].chars().next().unwrap();
-        skipped_cols += char_display_width(ch);
-        byte_idx += ch.len_utf8();
+        break;
     }
     let second_start = byte_idx;
 
@@ -510,19 +660,27 @@ pub fn get_horizontal_scroll_bounds(
     let available_cols = cols.saturating_sub(line_number_padding);
     let mut used_cols = 0;
     if available_cols > 0 {
-        while byte_idx < bytes.len() {
-            let esc_len = csi_escape_len(bytes, byte_idx);
-            if esc_len > 0 {
-                byte_idx += esc_len;
-                continue;
+        'take: while byte_idx < bytes.len() {
+            for ch in line[byte_idx..].chars() {
+                if ch == '\x1b' {
+                    let esc_len = csi_escape_len(bytes, byte_idx);
+                    if esc_len > 0 {
+                        byte_idx += esc_len;
+                        continue 'take;
+                    }
+                }
+                let width = if (0x20..0x7f).contains(&(ch as u32)) {
+                    1
+                } else {
+                    char_display_width(ch)
+                };
+                if used_cols + width > available_cols {
+                    break 'take;
+                }
+                used_cols += width;
+                byte_idx += ch.len_utf8();
             }
-            let ch = line[byte_idx..].chars().next().unwrap();
-            let width = char_display_width(ch);
-            if used_cols + width > available_cols {
-                break;
-            }
-            used_cols += width;
-            byte_idx += ch.len_utf8();
+            break;
         }
     }
     let second_end = byte_idx;
@@ -536,14 +694,22 @@ pub fn get_horizontal_scroll_bounds(
 /// `initial` tells any extra text to be inserted before each line. For functions that use this
 /// function over terminals, this should be set to `\r` to avoid broken display.
 /// The `\r` resets the cursor to the start of the line.
+///
+/// The whole pass is written at once: a redraw otherwise costs one syscall per
+/// row on sinks without their own buffering, such as `/dev/tty` or a
+/// line-buffered stdout.
 pub fn write_raw_lines<L: Display>(
     out: &mut impl Write,
     lines: &[L],
     initial: Option<&str>,
 ) -> Result<(), MinusError> {
+    let mut buf = String::new();
     for line in lines {
-        writeln!(out, "{}{line}", initial.unwrap_or(""))?;
+        buf.push_str(initial.unwrap_or(""));
+        let _ = write!(buf, "{line}");
+        buf.push('\n');
     }
+    out.write_all(buf.as_bytes())?;
     Ok(())
 }
 

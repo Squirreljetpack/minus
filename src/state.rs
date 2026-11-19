@@ -25,8 +25,6 @@ use crossterm::{
     style::{Color, SetStyle},
 };
 use parking_lot::Mutex;
-#[cfg(feature = "search")]
-use std::collections::BTreeSet;
 use std::{
     borrow::Cow,
     collections::hash_map::RandomState,
@@ -48,9 +46,12 @@ pub struct SearchState {
     pub search_mode: SearchMode,
     /// Stores the most recent search term
     pub(crate) search_term: Option<regex::Regex>,
-    /// Lines where searches have a match
-    /// In order to avoid duplicate entries of lines, we keep it in a [`BTreeSet`]
-    pub(crate) search_idx: BTreeSet<usize>,
+    /// Row indices where the search term has a match, in ascending order
+    ///
+    /// Rows are appended in display order and the tail is dropped when
+    /// unterminated rows are reformatted, so the vector stays sorted and free
+    /// of duplicates.
+    pub(crate) search_idx: Vec<usize>,
     /// Index of search item currently in focus
     /// It should be 0 even when no search is in action
     pub(crate) search_mark: usize,
@@ -82,7 +83,7 @@ impl Default for SearchState {
         Self {
             search_mode: SearchMode::Unknown,
             search_term: None,
-            search_idx: BTreeSet::new(),
+            search_idx: Vec::new(),
             search_mark: 0,
             incremental_search_condition,
             smart_case: false,
@@ -381,8 +382,11 @@ impl PagerState {
             self.cols,
             self.screen.line_wrapping,
             self.screen.line_number_padding,
+            &mut self.lines_to_row_map,
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
+            #[cfg(feature = "search")]
+            &mut self.search_state.search_idx,
             #[cfg(feature = "image")]
             screen::ImageFormatArgs {
                 byte_offset: 0,
@@ -395,7 +399,6 @@ impl PagerState {
 
         #[cfg(feature = "search")]
         {
-            self.search_state.search_idx = format_result.append_search_idx;
             self.search_state.search_mark =
                 next_nth_match(&self.search_state.search_idx, self.upper_mark, 0).unwrap_or(0);
         }
@@ -404,7 +407,7 @@ impl PagerState {
             self.screen.image_spans = format_result.image_spans;
             self.sync_image_focus();
         }
-        self.lines_to_row_map = format_result.lines_to_row_map;
+        self.screen.line_count = format_result.lines_formatted;
         self.screen.max_line_length = format_result.max_line_length;
 
         self.screen.unterminated = format_result.num_unterminated;
@@ -437,11 +440,13 @@ impl PagerState {
         let mut search_str = String::new();
         #[cfg(feature = "search")]
         if !self.search_state.search_idx.is_empty() {
-            search_str.push(' ');
-            search_str.push_str(&(self.search_state.search_mark + 1).to_string());
-            search_str.push('/');
-            search_str.push_str(&self.search_state.search_idx.len().to_string());
-            search_str.push(' ');
+            use std::fmt::Write as _;
+            let _ = write!(
+                search_str,
+                " {}/{} ",
+                self.search_state.search_mark + 1,
+                self.search_state.search_idx.len()
+            );
         }
 
         // And get the string that will contain the prefix_num
@@ -494,18 +499,19 @@ impl PagerState {
         let prefix_len = prefix_str.len();
         let indicators_len = search_len + prefix_len + follow_mode_str.len();
         let available_space = self.cols.saturating_sub(indicators_len);
-        let extra_space = available_space.saturating_sub(prompt_str.chars().count());
-
-        let byte_idx = prompt_str.char_indices().nth(available_space);
+        let mut char_count = 0;
+        let mut trunc_byte_idx = None;
+        for (idx, _) in prompt_str.char_indices() {
+            if char_count == available_space {
+                trunc_byte_idx = Some(idx);
+                break;
+            }
+            char_count += 1;
+        }
+        let extra_space = available_space.saturating_sub(char_count);
 
         // The if-case is especially frequent under non-tty conditions
-        let dsp_prompt: &str = if extra_space == 0
-            && let Some((idx, _)) = byte_idx
-        {
-            &prompt_str[..idx]
-        } else {
-            prompt_str
-        };
+        let dsp_prompt: &str = trunc_byte_idx.map_or(prompt_str, |idx| &prompt_str[..idx]);
 
         // push the prompt/msg/toast/selection hint
         if self.toast.is_some() {
@@ -518,7 +524,7 @@ impl PagerState {
             format_string.push_str(PROMPT_SPEC);
         }
         format_string.push_str(dsp_prompt);
-        format_string.push_str(&" ".repeat(extra_space));
+        format_string.extend(std::iter::repeat_n(' ', extra_space));
 
         // add the prefix_num if it exists
         if prefix_len > 0 {
@@ -781,33 +787,42 @@ impl PagerState {
     #[must_use]
     pub fn extract_selection(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
-        let lines = self.screen.orig_text.lines().collect::<Vec<_>>();
         let start_line = self.lines_to_row_map.row_to_line(start.absolute_row)?;
         let end_line = self.lines_to_row_map.row_to_line(end.absolute_row)?;
+        let mut lines = self.screen.orig_text.lines().skip(start_line);
 
-        let mut selected = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
+        let mut out = String::with_capacity((end_line.saturating_sub(start_line) + 1) * 32);
+        let mut line_buf = String::new();
         for line_idx in start_line..=end_line {
-            let raw_line = *lines.get(line_idx)?;
-            let line = strip_ansi(raw_line);
-            let line_len = line.chars().count();
+            let raw_line = lines.next()?;
+            if line_idx > start_line {
+                out.push('\n');
+            }
+            if line_idx != start_line && line_idx != end_line {
+                strip_ansi_into(raw_line, &mut out);
+                continue;
+            }
+            line_buf.clear();
+            strip_ansi_into(raw_line, &mut line_buf);
+            let line_len = line_buf.chars().count();
             let start_col = if line_idx == start_line {
-                self.selection_col_in_line(start, line_idx, &line)
+                self.selection_col_in_line(start, line_idx, &line_buf)
                     .min(line_len)
             } else {
                 0
             };
             let end_col = if line_idx == end_line {
-                self.selection_col_in_line(end, line_idx, &line)
+                self.selection_col_in_line(end, line_idx, &line_buf)
                     .saturating_add(1)
                     .min(line_len)
             } else {
                 line_len
             };
 
-            selected.push(slice_chars(&line, start_col, end_col).to_string());
+            out.push_str(slice_chars(&line_buf, start_col, end_col));
         }
 
-        Some(selected.join("\n"))
+        Some(out)
     }
 
     pub(crate) fn render_rows_for_display(&self, start: usize, end: usize) -> Vec<Cow<'_, str>> {
@@ -822,17 +837,19 @@ impl PagerState {
             let mut rows: Vec<Cow<'_, str>> = (start..end)
                 .filter_map(|absolute_row| self.render_row_for_display(absolute_row))
                 .collect();
-            screen::slice_image_spans(
-                &self.screen.image_spans,
-                start,
-                if self.screen.line_wrapping {
-                    0
-                } else {
-                    self.left_mark
-                },
-                self.image_avail_cols(),
-                &mut rows,
-            );
+            if !self.screen.image_spans.is_empty() {
+                screen::slice_image_spans(
+                    &self.screen.image_spans,
+                    start,
+                    if self.screen.line_wrapping {
+                        0
+                    } else {
+                        self.left_mark
+                    },
+                    self.image_avail_cols(),
+                    &mut rows,
+                );
+            }
             rows
         }
     }
@@ -1005,9 +1022,7 @@ impl PagerState {
         };
         let row_in_line = selection.absolute_row.saturating_sub(line_start_row);
         let cols_avail = self.wrapped_cols_available();
-        let wrapped_rows = textwrap::wrap(line, cols_avail.max(1));
-        let preceding_chars = wrapped_rows
-            .iter()
+        let preceding_chars = display::wrap_line(line, cols_avail.max(1))
             .take(row_in_line)
             .map(|row| row.chars().count())
             .sum::<usize>();
@@ -1029,14 +1044,17 @@ impl PagerState {
     pub(crate) fn append_str(&mut self, text: &str) -> AppendStyle {
         let old_lc = self.screen.line_count();
         let old_lc_dgts = minus_core::utils::digits(old_lc);
-        let mut append_result = self.screen.push_screen_buf(
+        let append_result = self.screen.push_screen_buf(
             text,
             self.line_numbers,
             self.cols.try_into().unwrap(),
+            &mut self.lines_to_row_map,
             #[cfg(feature = "image")]
             self.rows.saturating_sub(1).max(1),
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
+            #[cfg(feature = "search")]
+            &mut self.search_state.search_idx,
         );
         // Appending can emit image spans without a reformat; a pending image
         // focus lands on them here.
@@ -1046,15 +1064,6 @@ impl PagerState {
         }
         let new_lc = self.screen.line_count();
         let new_lc_dgts = minus_core::utils::digits(new_lc);
-        #[cfg(feature = "search")]
-        {
-            let mut append_search_idx = append_result.append_search_idx;
-            self.search_state.search_idx.append(&mut append_search_idx);
-        }
-        self.lines_to_row_map.append(
-            &mut append_result.lines_to_row_map,
-            append_result.clean_append,
-        );
 
         if self.line_numbers.is_on() && (new_lc_dgts != old_lc_dgts && old_lc_dgts != 0) {
             self.reformat_display();
@@ -1095,21 +1104,26 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + REVERSE.len() + RESET.len());
     let mut byte_idx = 0;
+    let mut span_start = 0;
     let mut visible_idx = 0;
     let mut highlighted = false;
 
     while byte_idx < bytes.len() {
         if highlighted && visible_idx == end {
+            out.push_str(&line[span_start..byte_idx]);
             out.push_str(RESET);
-            highlighted = false;
+            out.push_str(&line[byte_idx..]);
+            return out.into();
         }
         if !highlighted && visible_idx == start {
+            out.push_str(&line[span_start..byte_idx]);
             out.push_str(REVERSE);
+            span_start = byte_idx;
             highlighted = true;
         }
 
-        if bytes[byte_idx] == b'\x1b' && bytes.get(byte_idx + 1) == Some(&b'[') {
-            let esc_start = byte_idx;
+        let b = bytes[byte_idx];
+        if b == b'\x1b' && bytes.get(byte_idx + 1) == Some(&b'[') {
             byte_idx += 2;
             let mut final_byte = 0;
             while byte_idx < bytes.len() {
@@ -1120,19 +1134,24 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
                     break;
                 }
             }
-            out.push_str(&line[esc_start..byte_idx]);
             if highlighted && final_byte == b'm' {
+                out.push_str(&line[span_start..byte_idx]);
                 out.push_str(REVERSE);
+                span_start = byte_idx;
             }
             continue;
         }
 
-        let ch = line[byte_idx..].chars().next().unwrap();
-        out.push(ch);
+        if b < 0x80 {
+            byte_idx += 1;
+        } else {
+            let ch = line[byte_idx..].chars().next().unwrap();
+            byte_idx += ch.len_utf8();
+        }
         visible_idx += 1;
-        byte_idx += ch.len_utf8();
     }
 
+    out.push_str(&line[span_start..]);
     if highlighted {
         out.push_str(RESET);
     }
@@ -1142,10 +1161,17 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
 
 pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    strip_ansi_into(s, &mut out);
+    out
+}
+
+pub(crate) fn strip_ansi_into(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
+    let mut text_start = 0;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\x1b' {
+            out.push_str(&s[text_start..i]);
             if i + 1 < bytes.len() {
                 match bytes[i + 1] {
                     b'[' => {
@@ -1179,8 +1205,10 @@ pub(crate) fn strip_ansi(s: &str) -> String {
             } else {
                 i += 1;
             }
-        } else if bytes[i] == 0x9b {
-            i += 1;
+            text_start = i;
+        } else if bytes[i] == 0xc2 && bytes.get(i + 1) == Some(&0x9b) {
+            out.push_str(&s[text_start..i]);
+            i += 2;
             while i < bytes.len() {
                 let b = bytes[i];
                 i += 1;
@@ -1188,13 +1216,12 @@ pub(crate) fn strip_ansi(s: &str) -> String {
                     break;
                 }
             }
+            text_start = i;
         } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
     }
-    out
+    out.push_str(&s[text_start..]);
 }
 
 #[cfg(test)]

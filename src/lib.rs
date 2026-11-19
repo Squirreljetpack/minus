@@ -316,4 +316,6 @@ impl std::ops::Not for LineNumbers {
 }
 
 #[cfg(test)]
+mod benches;
+#[cfg(test)]
 mod tests;

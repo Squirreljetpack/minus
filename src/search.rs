@@ -62,7 +62,6 @@ use crossterm::{
 };
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::{
     convert::{TryFrom, TryInto},
     fmt,
@@ -74,10 +73,6 @@ use unicode_width::UnicodeWidthStr;
 
 static INVERT: LazyLock<String> = LazyLock::new(|| Attribute::Reverse.to_string());
 static NORMAL: LazyLock<String> = LazyLock::new(|| Attribute::NoReverse.to_string());
-static ANSI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("[\\u001b\\u009b]\\[[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]")
-        .unwrap()
-});
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([\w_]+)|([-?~@#!$%^&*()-+={}\[\]:;\\|'/?<>.,"]+)|\W"#).unwrap()
@@ -404,9 +399,58 @@ pub(crate) fn compile_regex(query: &str, smart_case: bool) -> Option<Regex> {
     }
 }
 
+#[inline]
+pub(crate) fn has_ansi_escape(line: &str) -> bool {
+    line.as_bytes().iter().any(|&b| b == b'\x1b' || b == 0x9b)
+}
+
+/// Length in bytes of an ANSI CSI sequence starting at `bytes[idx]`, or `0` if none.
+#[inline]
+fn csi_len_at(bytes: &[u8], idx: usize) -> usize {
+    let prefix_len = if bytes.get(idx) == Some(&b'\x1b') && bytes.get(idx + 1) == Some(&b'[') {
+        2
+    } else if bytes.get(idx) == Some(&0xc2)
+        && bytes.get(idx + 1) == Some(&0x9b)
+        && bytes.get(idx + 2) == Some(&b'[')
+    {
+        3
+    } else {
+        return 0;
+    };
+    let mut i = idx + prefix_len;
+    while i < bytes.len() && matches!(bytes[i], b'(' | b')' | b'#' | b';' | b'?' | b'0'..=b'9') {
+        i += 1;
+    }
+    if i < bytes.len()
+        && matches!(
+            bytes[i],
+            b'0'..=b'9'
+                | b'A'..=b'O'
+                | b'R'
+                | b'Z'
+                | b'c'
+                | b'f'..=b'n'
+                | b'q'
+                | b'r'
+                | b'y'
+                | b'='
+                | b'>'
+                | b'<'
+        )
+    {
+        i + 1 - idx
+    } else {
+        0
+    }
+}
+
 fn line_matches_query(line: &str, query: &Regex) -> bool {
-    let stripped = ANSI_REGEX.replace_all(line, "");
-    query.is_match(stripped.as_ref())
+    if has_ansi_escape(line) {
+        let stripped = crate::state::strip_ansi(line);
+        query.is_match(&stripped)
+    } else {
+        query.is_match(line)
+    }
 }
 
 /// Horizontal-scroll geometry for cropping preview text rows. Image rows are
@@ -948,7 +992,6 @@ where
     }
 
     let refresh_display = |out: &mut O, input: &mut SearchInput| -> crate::Result<Option<usize>> {
-        input.rebuild_regex();
         let mut iso = IncrementalSearchOpts::from(ps);
         iso.initial_upper_mark = anchor_upper_mark;
         let preview = run_incremental_search(
@@ -1071,6 +1114,7 @@ where
             ..
         }) => {
             input.smart_case = !input.smart_case;
+            input.rebuild_regex();
             Ok(KeyOutcome::Preview(refresh_display(out, input)?))
         }
         Event::Key(KeyEvent {
@@ -1250,102 +1294,129 @@ pub(crate) fn fetch_input(
     })
 }
 
-pub(crate) fn highlight_matches_args<'a, 'b>(
+pub(crate) const fn highlight_matches_args<'a, 'b>(
     line: &'a str,
     query: &'b Regex,
     accurate: bool,
 ) -> HighlightMatchesArgs<'a, 'b> {
-    let stripped_str = ANSI_REGEX.replace_all(line, "");
-    let is_match = query.is_match(&stripped_str);
     HighlightMatchesArgs {
         line,
         query,
         accurate,
-        is_match,
     }
 }
 
-fn highlight_line_matches_ansi(line: &str, query: &regex::Regex, accurate: bool) -> String {
-    let stripped_str = ANSI_REGEX.replace_all(line, "");
+fn write_highlighted_plain_matches(out: &mut String, line: &str, query: &Regex) -> bool {
+    let mut matches = query.find_iter(line);
+    let Some(first) = matches.next() else {
+        out.push_str(line);
+        return false;
+    };
+    let invert = INVERT.as_str();
+    let normal = NORMAL.as_str();
+    out.push_str(&line[..first.start()]);
+    out.push_str(invert);
+    out.push_str(first.as_str());
+    out.push_str(normal);
+    let mut last = first.end();
+    for m in matches {
+        out.push_str(&line[last..m.start()]);
+        out.push_str(invert);
+        out.push_str(m.as_str());
+        out.push_str(normal);
+        last = m.end();
+    }
+    out.push_str(&line[last..]);
+    true
+}
 
-    // if it doesn't match, don't even try. Just return.
-    if !query.is_match(&stripped_str) {
-        return line.to_string();
+fn write_highlighted_ansi_matches(
+    out: &mut String,
+    line: &str,
+    query: &regex::Regex,
+    accurate: bool,
+) -> bool {
+    let bytes = line.as_bytes();
+    let mut escapes = Vec::new();
+    let mut stripped_str = String::with_capacity(line.len());
+    let mut last_esc_end = 0;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\x1b' || bytes[idx] == 0xc2 {
+            let len = csi_len_at(bytes, idx);
+            if len > 0 {
+                stripped_str.push_str(&line[last_esc_end..idx]);
+                escapes.push((stripped_str.len(), &line[idx..idx + len]));
+                idx += len;
+                last_esc_end = idx;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    if escapes.is_empty() {
+        return write_highlighted_plain_matches(out, line, query);
+    }
+    stripped_str.push_str(&line[last_esc_end..]);
+
+    let mut matches = query.find_iter(&stripped_str).peekable();
+    if matches.peek().is_none() {
+        out.push_str(line);
+        return false;
     }
 
-    // sum_width is used to calculate the total width of the ansi escapes
-    // up to the point in the original string where it is being used
-    let mut sum_width = 0;
+    let invert = INVERT.as_str();
+    let normal = NORMAL.as_str();
+    let mut cursor = 0;
+    let mut esc_idx = 0;
 
-    // find all ansi escapes in the original string, and map them
-    // to a Vec<(usize, &str)> where
-    //   .0 == the start index in the STRIPPED string
-    //   .1 == the escape sequence itself
-    let escapes = ANSI_REGEX
-        .find_iter(line)
-        .map(|escape| {
-            let start = escape.start();
-            let as_str = escape.as_str();
-            let ret = (start - sum_width, as_str);
-            sum_width += as_str.len();
-            ret
-        })
-        .collect::<Vec<_>>();
+    for m in matches {
+        let m_start = m.start();
+        let m_end = m.end();
 
-    // The matches of the term you're looking for, so that you can easily determine where
-    // the invert attributes will be placed
-    let matches = query
-        .find_iter(&stripped_str)
-        .flat_map(|c| [c.start(), c.end()])
-        .collect::<Vec<_>>();
-
-    // Highlight all the instances of the search term in the stripped string
-    // by inverting their background/foreground colors
-    let mut inverted = query
-        .replace_all(&stripped_str, |caps: &regex::Captures| {
-            format!("{}{}{}", *INVERT, &caps[0], *NORMAL)
-        })
-        .to_string();
-
-    // inserted_escs_len == the total length of the ascii escapes which have been re-inserted
-    // into the stripped string at the point where it is being checked.
-    let mut inserted_escs_len = 0;
-    for esc in escapes {
-        let match_count = matches.iter().take_while(|m| **m <= esc.0).count();
-        // Find how many invert|normal markers appear before this escape
-
-        // find the number of invert strings and number of uninvert strings that have been
-        // inserted up to this point in the string
-        let num_invert = match_count / 2;
-        let num_normal = match_count - num_invert;
-
-        // calculate the index which this escape should be re-inserted at by adding
-        // its position in the stripped string to the total length of the ansi escapes
-        // (both highlighting and the ones from the original string).
-        // TODO: Add more docs to this
-        let mut pos = if !accurate && match_count % 2 == 1 {
-            // INFO: Its safe to unwrap here
-            matches.get(match_count).unwrap()
-                + NORMAL.len()
-                + inserted_escs_len
-                + (num_invert * INVERT.len())
-                + (num_normal * NORMAL.len())
-        } else {
-            esc.0 + inserted_escs_len + (num_invert * INVERT.len()) + (num_normal * NORMAL.len())
-        };
-
-        if match_count % 2 == 1 {
-            pos = pos.saturating_sub(1);
+        while esc_idx < escapes.len() && escapes[esc_idx].0 < m_start {
+            let (esc_pos, esc_str) = escapes[esc_idx];
+            out.push_str(&stripped_str[cursor..esc_pos]);
+            out.push_str(esc_str);
+            cursor = esc_pos;
+            esc_idx += 1;
         }
 
-        // insert the escape back in
-        inverted.insert_str(pos, esc.1);
+        out.push_str(&stripped_str[cursor..m_start]);
+        out.push_str(invert);
+        cursor = m_start;
 
-        // increment the length of the escapes inserted back in
-        inserted_escs_len += esc.1.len();
+        if accurate {
+            while esc_idx < escapes.len() && escapes[esc_idx].0 < m_end {
+                let (esc_pos, esc_str) = escapes[esc_idx];
+                out.push_str(&stripped_str[cursor..esc_pos]);
+                out.push_str(esc_str);
+                cursor = esc_pos;
+                esc_idx += 1;
+            }
+            out.push_str(&stripped_str[cursor..m_end]);
+            out.push_str(normal);
+            cursor = m_end;
+        } else {
+            out.push_str(&stripped_str[m_start..m_end]);
+            out.push_str(normal);
+            cursor = m_end;
+            while esc_idx < escapes.len() && escapes[esc_idx].0 < m_end {
+                out.push_str(escapes[esc_idx].1);
+                esc_idx += 1;
+            }
+        }
     }
 
-    inverted
+    while esc_idx < escapes.len() {
+        let (esc_pos, esc_str) = escapes[esc_idx];
+        out.push_str(&stripped_str[cursor..esc_pos]);
+        out.push_str(esc_str);
+        cursor = esc_pos;
+        esc_idx += 1;
+    }
+    out.push_str(&stripped_str[cursor..]);
+    true
 }
 
 /// Highlights the search match
@@ -1358,43 +1429,54 @@ pub(crate) fn highlight_line_matches(
     query: &regex::Regex,
     accurate: bool,
 ) -> (String, bool) {
-    let highlighted = highlight_matches_args(line, query, accurate);
-    (highlighted.to_string(), highlighted.is_match)
+    let mut out = String::with_capacity(line.len() + 16);
+    let matched = write_highlighted_matches(&mut out, line, query, accurate);
+    (out, matched)
 }
 
 pub(crate) struct HighlightMatchesArgs<'a, 'b> {
     line: &'a str,
     query: &'b Regex,
     accurate: bool,
-    is_match: bool,
+}
+
+pub(crate) fn write_highlighted_matches(
+    out: &mut String,
+    line: &str,
+    query: &Regex,
+    accurate: bool,
+) -> bool {
+    if !has_ansi_escape(line) {
+        return write_highlighted_plain_matches(out, line, query);
+    }
+    write_highlighted_ansi_matches(out, line, query, accurate)
 }
 
 impl fmt::Display for HighlightMatchesArgs<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.is_match {
-            return f.write_str(self.line);
-        }
-
-        if !ANSI_REGEX.is_match(self.line) {
+        if !has_ansi_escape(self.line) {
+            let invert = INVERT.as_str();
+            let normal = NORMAL.as_str();
             let mut last = 0;
             for matched in self.query.find_iter(self.line) {
                 f.write_str(&self.line[last..matched.start()])?;
-                write!(f, "{}{}{}", *INVERT, matched.as_str(), *NORMAL)?;
+                f.write_str(invert)?;
+                f.write_str(matched.as_str())?;
+                f.write_str(normal)?;
                 last = matched.end();
             }
             return f.write_str(&self.line[last..]);
         }
 
-        f.write_str(&highlight_line_matches_ansi(
-            self.line,
-            self.query,
-            self.accurate,
-        ))
+        let mut highlighted = String::with_capacity(self.line.len() + 16);
+        write_highlighted_ansi_matches(&mut highlighted, self.line, self.query, self.accurate);
+        f.write_str(&highlighted)
     }
 }
 
 /// Return a index of an element from `search_idx` that will contain a search match and
-/// will be after the `upper_mark`
+/// will be after the `upper_mark`. `search_idx` must hold the matching row indices in
+/// ascending order.
 ///
 /// `jump` denotes how many indexes to jump through. For example if `search_idx` is
 /// `[5, 17, 25, 34, 42]` and `upper_mark` is at 7 and `jump` is set to 1 then this will
@@ -1410,7 +1492,7 @@ impl fmt::Display for HighlightMatchesArgs<'_, '_> {
 /// `upper_mark` and element at index  are equal i.e 17.
 #[must_use]
 pub(crate) fn next_nth_match(
-    search_idx: &BTreeSet<usize>,
+    search_idx: &[usize],
     upper_mark: usize,
     jump: usize,
 ) -> Option<usize> {
@@ -1420,15 +1502,15 @@ pub(crate) fn next_nth_match(
 
     // Find the index of the match that's exactly after the upper_mark.
     // If there isn't one, wrap to the first match in the file.
-    let nearest_idx = search_idx.iter().position(|i| {
-        if jump == 0 {
-            *i >= upper_mark
-        } else {
-            *i > upper_mark
-        }
-    });
-
-    let start_idx = nearest_idx.unwrap_or(0);
+    let start_idx = match jump {
+        0 => search_idx.partition_point(|&idx| idx < upper_mark),
+        _ => search_idx.partition_point(|&idx| idx <= upper_mark),
+    };
+    let start_idx = if start_idx == search_idx.len() {
+        0
+    } else {
+        start_idx
+    };
     let position_of_next_match = if jump == 0 {
         start_idx
     } else {
@@ -1992,7 +2074,8 @@ mod tests {
         out.clear();
         let mut iso = super::IncrementalSearchOpts::from(&ps);
         iso.initial_upper_mark = 3;
-        let eof_mark = super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
+        let eof_mark =
+            super::run_incremental_search(&mut out, &input, iso, None, |_| true).unwrap();
         assert_eq!(eof_mark, Some(0));
         let eof_rendered = String::from_utf8(out).unwrap();
         assert_eq!(eof_rendered.matches("\x1b7").count(), 1);
@@ -2002,13 +2085,13 @@ mod tests {
     #[test]
     fn test_next_match() {
         // A sample index for mocking actual search index matches
-        let search_idx = std::collections::BTreeSet::from([2, 10, 15, 17, 50]);
+        let search_idx = [2, 10, 15, 17, 50];
         let mut upper_mark = 0;
         let mut search_mark;
         for (i, v) in search_idx.iter().enumerate() {
             search_mark = super::next_nth_match(&search_idx, upper_mark, 1);
             assert_eq!(search_mark, Some(i));
-            let next_upper_mark = *search_idx.iter().nth(search_mark.unwrap()).unwrap();
+            let next_upper_mark = search_idx[search_mark.unwrap()];
             assert_eq!(next_upper_mark, *v);
             upper_mark = next_upper_mark;
         }

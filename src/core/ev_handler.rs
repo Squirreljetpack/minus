@@ -202,11 +202,7 @@ pub fn handle_event(
                 search::next_nth_match(&p.search_state.search_idx, p.upper_mark, 1);
             if let Some(pnm) = position_of_next_match {
                 p.search_state.search_mark = pnm;
-                if let Some(&upper_mark) = p
-                    .search_state
-                    .search_idx
-                    .iter()
-                    .nth(p.search_state.search_mark)
+                if let Some(&upper_mark) = p.search_state.search_idx.get(p.search_state.search_mark)
                 {
                     command_queue.push_back(Command::Io(IoCommand::SetUpperMark(upper_mark)));
                     p.format_prompt();
@@ -224,15 +220,10 @@ pub fn handle_event(
             }
             // Decrement the s_mark and get the preceding index
             p.search_state.search_mark = p.search_state.search_mark.saturating_sub(1);
-            if let Some(y) = p
-                .search_state
-                .search_idx
-                .iter()
-                .nth(p.search_state.search_mark)
-            {
+            if let Some(&y) = p.search_state.search_idx.get(p.search_state.search_mark) {
                 // If the index is less than or equal to the upper_mark, then set y to the new upper_mark
-                if *y < p.upper_mark {
-                    command_queue.push_back(Command::UserInput(InputEvent::UpdateUpperMark(*y)));
+                if y < p.upper_mark {
+                    command_queue.push_back(Command::UserInput(InputEvent::UpdateUpperMark(y)));
                     p.format_prompt();
                     command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
                 }
@@ -250,28 +241,19 @@ pub fn handle_event(
                 if let Some(mut upper_mark) = p
                     .search_state
                     .search_idx
-                    .iter()
-                    .nth(p.search_state.search_mark)
+                    .get(p.search_state.search_mark)
                     .copied()
                 {
                     // Ensure there is enough text available after location corresponding to
                     // position_of_next_match so that we can display a pagefull of data. If not,
                     // reduce it so that a pagefull of text can be accommodated.
                     // NOTE: Add 1 to total number of lines to avoid off-by-one errors
-                    while p.upper_mark.saturating_add(p.rows)
+                    while upper_mark.saturating_add(p.rows)
                         > p.screen.formatted_lines_count().saturating_add(1)
+                        && p.search_state.search_mark > 0
                     {
-                        p.search_state.search_mark = p.search_state.search_mark.saturating_sub(1);
-                        if let Some(&new_mark) = p
-                            .search_state
-                            .search_idx
-                            .iter()
-                            .nth(p.search_state.search_mark)
-                        {
-                            upper_mark = new_mark;
-                        } else {
-                            break;
-                        }
+                        p.search_state.search_mark -= 1;
+                        upper_mark = p.search_state.search_idx[p.search_state.search_mark];
                     }
                     command_queue
                         .push_back(Command::UserInput(InputEvent::UpdateUpperMark(upper_mark)));
@@ -290,15 +272,10 @@ pub fn handle_event(
             }
             // Decrement the s_mark and get the preceding index
             p.search_state.search_mark = p.search_state.search_mark.saturating_sub(n);
-            if let Some(y) = p
-                .search_state
-                .search_idx
-                .iter()
-                .nth(p.search_state.search_mark)
-            {
+            if let Some(&y) = p.search_state.search_idx.get(p.search_state.search_mark) {
                 // If the index is less than or equal to the upper_mark, then set y to the new upper_mark
-                if *y < p.upper_mark {
-                    command_queue.push_back(Command::Io(IoCommand::SetUpperMark(*y)));
+                if y < p.upper_mark {
+                    command_queue.push_back(Command::Io(IoCommand::SetUpperMark(y)));
                     p.format_prompt();
                     command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
                 }
@@ -314,7 +291,6 @@ pub fn handle_event(
         Command::AppendData(text) => {
             if let Some(ref mut hs) = p.help_state {
                 hs.screen.orig_text.push_str(&text);
-                hs.screen.line_count = hs.screen.orig_text.lines().count();
                 return;
             }
             let prev_unterminated = p.screen.unterminated;
@@ -689,12 +665,7 @@ fn apply_search_outcome(
     p.search_state.search_term = Some(compiled_regex);
     p.pending_go_to_line = None;
     p.reformat_display();
-    if let Some(&upper_mark) = p
-        .search_state
-        .search_idx
-        .iter()
-        .nth(p.search_state.search_mark)
-    {
+    if let Some(&upper_mark) = p.search_state.search_idx.get(p.search_state.search_mark) {
         p.upper_mark = upper_mark;
     }
     command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
@@ -1098,6 +1069,40 @@ mod tests {
         assert!(ps.help_state.is_none());
         assert!(!is_exited.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(ps.screen.orig_text, "original text\n");
+    }
+
+    #[test]
+    fn append_data_during_help_updates_line_count_on_exit() {
+        let mut ps = PagerState::new().unwrap();
+        ps.screen.set_orig_text("line 1\n".to_string());
+        ps.reformat_display();
+        let mut command_queue = CommandQueue::new_zero();
+        let is_exited = Arc::new(AtomicBool::new(false));
+
+        handle_event(
+            Command::UserInput(InputEvent::ShowHelp),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert!(ps.help_state.is_some());
+
+        handle_event(
+            Command::AppendData("line 2\nline 3\n".to_string()),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        handle_event(
+            Command::UserInput(InputEvent::Exit),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+
+        assert!(ps.help_state.is_none());
+        assert_eq!(ps.screen.orig_text, "line 1\nline 2\nline 3\n");
+        assert_eq!(ps.screen.line_count(), 3);
     }
 
     #[test]
@@ -1568,7 +1573,7 @@ mod tests {
         ps.search_state.search_mode = SearchMode::Forward;
         ps.search_state.smart_case = true;
         ps.search_state.search_term = compile_regex("needle", true);
-        ps.search_state.search_idx.insert(3);
+        ps.search_state.search_idx.push(3);
         ps.search_state.search_mark = 1;
         let mut command_queue = CommandQueue::new_zero();
 

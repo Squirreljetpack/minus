@@ -19,6 +19,22 @@ impl LinesRowMap {
         Self(Vec::new())
     }
 
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    pub fn pop(&mut self) {
+        self.0.pop();
+    }
+
     pub fn append(&mut self, idx: &mut Self, clean_append: bool) {
         if !clean_append {
             self.0.pop();
