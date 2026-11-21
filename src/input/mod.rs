@@ -369,6 +369,14 @@ pub trait InputClassifier {
     fn help_text(&self) -> Option<HelpText> {
         None
     }
+
+    /// Build the contents of the help screen for the given pager state, if
+    /// supported.
+    ///
+    /// Defaults to [`Self::help_text`].
+    fn help_text_for_state(&self, _ps: &PagerState) -> Option<HelpText> {
+        self.help_text()
+    }
 }
 
 /// Insert the default set of actions into the [`HashedEventRegister`]
@@ -392,7 +400,7 @@ where
         let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
         InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(position))
     });
-    map.add_described_key_events(&["c-f"], "toggle follow", |_, ps| {
+    map.add_default_only_key_events(&["c-f"], "toggle follow", |_, ps| {
         InputEvent::FollowOutput(!ps.follow_output)
     });
     map.add_described_key_events(&["enter"], "scroll lines", |_, ps| {
@@ -439,7 +447,7 @@ where
     map.add_described_key_events(&["pagedown", "space"], "page down", |_, ps| {
         InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(ps.rows - 1))
     });
-    map.add_described_key_events(&["c-l"], "toggle line numbers", |_, ps| {
+    map.add_default_only_key_events(&["c-l"], "toggle line numbers", |_, ps| {
         InputEvent::UpdateLineNumber(!ps.line_numbers)
     });
     map.add_described_key_events(&["end"], "bottom", |_, _| {
@@ -447,16 +455,16 @@ where
     });
     #[cfg(feature = "search")]
     {
-        map.add_described_key_events(&["/"], "search forward", |_, _| {
+        map.add_default_only_key_events(&["/"], "search forward", |_, _| {
             InputEvent::Search(SearchMode::Forward)
         });
-        map.add_described_key_events(&["?"], "search backward", |_, _| {
+        map.add_default_only_key_events(&["?"], "search backward", |_, _| {
             InputEvent::Search(SearchMode::Reverse)
         });
-        map.add_described_key_events(&["m-i"], "toggle smart case", |_, _| {
+        map.add_default_only_key_events(&["m-i"], "toggle smart case", |_, _| {
             InputEvent::ToggleSmartCase
         });
-        map.add_described_key_events(&["n"], "next match", |_, ps| {
+        map.add_default_only_key_events(&["n"], "next match", |_, ps| {
             let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
 
             if ps.search_state.search_mode == SearchMode::Forward {
@@ -467,7 +475,7 @@ where
                 InputEvent::Ignore
             }
         });
-        map.add_described_key_events(&["p", "s-n"], "previous match", |_, ps| {
+        map.add_default_only_key_events(&["p", "s-n"], "previous match", |_, ps| {
             let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
 
             if ps.search_state.search_mode == SearchMode::Forward {
@@ -505,7 +513,7 @@ where
     // `left:up` with its own delivery closure composed from the same
     // primitives (see the "Copying selections" section of the module docs).
     // Esc simply clears an active selection.
-    map.add_described_key_events(&["esc"], "clear selection", |_, _| {
+    map.add_default_only_key_events(&["esc"], "clear selection", |_, _| {
         InputEvent::ClearSelection
     });
     map.add_mouse_events(&["left:up"], |_, ps| {

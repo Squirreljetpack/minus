@@ -37,7 +37,8 @@ enum KeyRole {
 #[derive(Clone)]
 struct EventCallback {
     cb: EventReturnType,
-    desc: Cow<'static, str>,
+    default_desc: Cow<'static, str>,
+    image_desc: Cow<'static, str>,
     role: KeyRole,
 }
 
@@ -158,6 +159,10 @@ where
     fn help_text(&self) -> Option<HelpText> {
         Some(self.help_text())
     }
+
+    fn help_text_for_state(&self, ps: &PagerState) -> Option<HelpText> {
+        Some(self.help_text_for_state(ps))
+    }
 }
 
 // ####################
@@ -198,27 +203,52 @@ where
     /// footer.
     #[must_use]
     pub fn help_text(&self) -> HelpText {
+        self.build_help_text(false)
+    }
+
+    /// Build the help screen contents and prompt for the current pager state.
+    ///
+    /// When an image is focused, image-mode bindings are included and
+    /// non-image-mode built-in bindings are omitted; otherwise image-mode-only
+    /// bindings are omitted. Custom described bindings remain visible in both
+    /// modes.
+    #[must_use]
+    #[cfg_attr(not(feature = "image"), allow(unused_variables))]
+    pub fn help_text_for_state(&self, ps: &PagerState) -> HelpText {
+        #[cfg(feature = "image")]
+        let image_mode = ps.focused_image.is_some();
+        #[cfg(not(feature = "image"))]
+        let image_mode = false;
+        self.build_help_text(image_mode)
+    }
+
+    fn build_help_text(&self, image_mode: bool) -> HelpText {
         let mut described = Vec::new();
         let mut exit_keys = Vec::new();
         let mut help_keys = Vec::new();
         for (k, entry) in &self.events {
             if let EventWrapper::ExactMatchEvent(Event::Key(ke)) = k {
+                let desc = if image_mode {
+                    entry.image_desc.as_ref()
+                } else {
+                    entry.default_desc.as_ref()
+                };
                 match entry.role {
                     KeyRole::Exit => {
                         exit_keys.push(format_key(ke));
-                        if entry.desc.is_empty() {
+                        if desc.is_empty() {
                             described.push((ke, "quit"));
                         }
                     }
                     KeyRole::ToggleHelp => {
                         help_keys.push(format_key(ke));
-                        if entry.desc.is_empty() {
+                        if desc.is_empty() {
                             described.push((ke, "help"));
                         }
                     }
                     KeyRole::None => {}
                 }
-                described.push((ke, entry.desc.as_ref()));
+                described.push((ke, desc));
             }
         }
         exit_keys.sort();
@@ -255,7 +285,8 @@ where
             EventWrapper::WildEvent,
             EventCallback {
                 cb: Arc::new(cb),
-                desc: Cow::Borrowed(""),
+                default_desc: Cow::Borrowed(""),
+                image_desc: Cow::Borrowed(""),
                 role: KeyRole::None,
             },
         );
@@ -297,7 +328,8 @@ where
             EventWrapper::ExactMatchEvent(Event::Resize(0, 0)),
             EventCallback {
                 cb: v,
-                desc: Cow::Borrowed(""),
+                default_desc: Cow::Borrowed(""),
+                image_desc: Cow::Borrowed(""),
                 role: KeyRole::None,
             },
         );
@@ -313,16 +345,26 @@ where
     #[cfg(feature = "image")]
     #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
     pub fn add_image_keys(&mut self) {
-        self.add_described_key_events(&["i"], "focus image", |_, ps| {
-            if ps.focused_image.is_some() {
-                InputEvent::ExitImageFocus
-            } else {
-                InputEvent::FocusTopImage
-            }
-        });
-        self.add_described_key_events_checked(
+        self.insert_key_events(
+            &["i"],
+            "focus image",
+            "exit image focus",
+            KeyRole::None,
+            false,
+            |_, ps| {
+                if ps.focused_image.is_some() {
+                    InputEvent::ExitImageFocus
+                } else {
+                    InputEvent::FocusTopImage
+                }
+            },
+        );
+        self.insert_key_events(
             &["esc"],
             "clear selection",
+            "exit image focus",
+            KeyRole::None,
+            false,
             |_, ps| {
                 if ps.focused_image.is_some() {
                     InputEvent::ExitImageFocus
@@ -330,21 +372,20 @@ where
                     InputEvent::ClearSelection
                 }
             },
-            true,
         );
-        self.add_described_key_events(&["+", "s-+"], "zoom in image", |_, ps| {
+        self.add_image_only_key_events(&["+", "s-+"], "zoom in image", |_, ps| {
             image_input(ps, InputEvent::ImageZoomIn)
         });
-        self.add_described_key_events(&["dash"], "zoom out image", |_, ps| {
+        self.add_image_only_key_events(&["dash"], "zoom out image", |_, ps| {
             image_input(ps, InputEvent::ImageZoomOut)
         });
-        self.add_described_key_events(&["="], "reset all image sizes", |_, ps| {
+        self.add_image_only_key_events(&["="], "reset all image sizes", |_, ps| {
             image_input(ps, InputEvent::ImageResetAll)
         });
-        self.add_described_key_events(&["r"], "rotate image clockwise", |_, ps| {
+        self.add_image_only_key_events(&["r"], "rotate image clockwise", |_, ps| {
             image_input(ps, InputEvent::ImageRotateCw)
         });
-        self.add_described_key_events(&["s-r", "R"], "rotate image counter-clockwise", |_, ps| {
+        self.add_image_only_key_events(&["s-r", "R"], "rotate image counter-clockwise", |_, ps| {
             image_input(ps, InputEvent::ImageRotateCcw)
         });
     }
@@ -404,18 +445,8 @@ where
         desc: impl Into<Cow<'static, str>>,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        let v = Arc::new(cb);
         let d = desc.into();
-        for k in keys {
-            self.events.insert(
-                Event::Key(super::definitions::keydefs::parse_key_event(k)).into(),
-                EventCallback {
-                    cb: v.clone(),
-                    desc: d.clone(),
-                    role: KeyRole::None,
-                },
-            );
-        }
+        self.insert_key_events(keys, d.clone(), d, KeyRole::None, false, cb);
     }
 
     /// Add all elements of `desc` as key bindings that minus should respond to with the callback `cb`.
@@ -457,24 +488,8 @@ where
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
         remap: bool,
     ) {
-        let v = Arc::new(cb);
         let d = desc.into();
-        for k in keys {
-            let def: EventWrapper =
-                Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
-            assert!(
-                !self.events.contains_key(&def) || remap,
-                "Keybinding {k:?} is already defined; pass remap=true to override it"
-            );
-            self.events.insert(
-                def,
-                EventCallback {
-                    cb: v.clone(),
-                    desc: d.clone(),
-                    role: KeyRole::None,
-                },
-            );
-        }
+        self.insert_key_events(keys, d.clone(), d, KeyRole::None, !remap, cb);
     }
 
     /// Removes the callback associated with the all the elements of `desc`.
@@ -603,20 +618,27 @@ where
     pub fn add_copy_key(&mut self, keys: &[&str], deliver: impl Fn(&str) + Send + Sync + 'static) {
         let deliver = Arc::new(deliver);
         let keys = if keys.is_empty() { &["y"][..] } else { keys };
-        self.add_role_key_events(keys, "copy selection", KeyRole::None, move |_, ps| {
-            if ps.selection.is_some() && ps.selection != ps.selection_anchor {
-                if let Some(text) = ps.extract_selection() {
-                    deliver(&text);
+        self.insert_key_events(
+            keys,
+            "copy selection",
+            "",
+            KeyRole::None,
+            false,
+            move |_, ps| {
+                if ps.selection.is_some() && ps.selection != ps.selection_anchor {
+                    if let Some(text) = ps.extract_selection() {
+                        deliver(&text);
+                    }
+                    // An explicit copy also puts the highlight away
+                    InputEvent::ClearSelection
+                } else if ps.selection.is_some() || ps.selection_anchor.is_some() {
+                    // Zero-length (plain click): put the artifact away
+                    InputEvent::ClearSelection
+                } else {
+                    InputEvent::Ignore
                 }
-                // An explicit copy also puts the highlight away
-                InputEvent::ClearSelection
-            } else if ps.selection.is_some() || ps.selection_anchor.is_some() {
-                // Zero-length (plain click): put the artifact away
-                InputEvent::ClearSelection
-            } else {
-                InputEvent::Ignore
-            }
-        });
+            },
+        );
     }
 
     /// Add key binding(s) that copy the selection with conflict checking.
@@ -634,10 +656,12 @@ where
     ) {
         let deliver = Arc::new(deliver);
         let keys = if keys.is_empty() { &["y"][..] } else { keys };
-        self.add_role_key_events_checked(
+        self.insert_key_events(
             keys,
             "copy selection",
+            "",
             KeyRole::None,
+            !remap,
             move |_, ps| {
                 if ps.selection.is_some() && ps.selection != ps.selection_anchor {
                     if let Some(text) = ps.extract_selection() {
@@ -650,8 +674,28 @@ where
                     InputEvent::Ignore
                 }
             },
-            remap,
         );
+    }
+
+    /// Add key bindings shown only in default (non-image) mode.
+    pub(crate) fn add_default_only_key_events(
+        &mut self,
+        keys: &[&str],
+        desc: impl Into<Cow<'static, str>>,
+        cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
+    ) {
+        self.insert_key_events(keys, desc, "", KeyRole::None, false, cb);
+    }
+
+    /// Add key bindings shown only in image mode.
+    #[cfg(feature = "image")]
+    fn add_image_only_key_events(
+        &mut self,
+        keys: &[&str],
+        desc: impl Into<Cow<'static, str>>,
+        cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
+    ) {
+        self.insert_key_events(keys, "", desc, KeyRole::None, false, cb);
     }
 
     /// Insert key bindings tagged with a help-related [`KeyRole`].
@@ -662,18 +706,8 @@ where
         role: KeyRole,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        let v = Arc::new(cb);
         let d = desc.into();
-        for k in keys {
-            self.events.insert(
-                Event::Key(super::definitions::keydefs::parse_key_event(k)).into(),
-                EventCallback {
-                    cb: v.clone(),
-                    desc: d.clone(),
-                    role,
-                },
-            );
-        }
+        self.insert_key_events(keys, d.clone(), d, role, false, cb);
     }
 
     /// Insert key bindings tagged with a help-related [`KeyRole`], with
@@ -686,19 +720,35 @@ where
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
         remap: bool,
     ) {
-        let v = Arc::new(cb);
         let d = desc.into();
+        self.insert_key_events(keys, d.clone(), d, role, !remap, cb);
+    }
+
+    fn insert_key_events(
+        &mut self,
+        keys: &[&str],
+        default_desc: impl Into<Cow<'static, str>>,
+        image_desc: impl Into<Cow<'static, str>>,
+        role: KeyRole,
+        check_conflict: bool,
+        cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
+    ) {
+        let v = Arc::new(cb);
+        let default_desc = default_desc.into();
+        let image_desc = image_desc.into();
         for k in keys {
-            let def = Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
+            let def: EventWrapper =
+                Event::Key(super::definitions::keydefs::parse_key_event(k)).into();
             assert!(
-                !self.events.contains_key(&def) || remap,
+                !check_conflict || !self.events.contains_key(&def),
                 "Keybinding {k:?} is already defined; pass remap=true to override it"
             );
             self.events.insert(
                 def,
                 EventCallback {
                     cb: v.clone(),
-                    desc: d.clone(),
+                    default_desc: default_desc.clone(),
+                    image_desc: image_desc.clone(),
                     role,
                 },
             );
@@ -739,7 +789,8 @@ where
                 Event::Mouse(super::definitions::mousedefs::parse_mouse_event(k)).into(),
                 EventCallback {
                     cb: v.clone(),
-                    desc: Cow::Borrowed(""),
+                    default_desc: Cow::Borrowed(""),
+                    image_desc: Cow::Borrowed(""),
                     role: KeyRole::None,
                 },
             );
@@ -782,7 +833,8 @@ where
                 def,
                 EventCallback {
                     cb: v.clone(),
-                    desc: Cow::Borrowed(""),
+                    default_desc: Cow::Borrowed(""),
+                    image_desc: Cow::Borrowed(""),
                     role: KeyRole::None,
                 },
             );

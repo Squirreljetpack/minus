@@ -227,6 +227,13 @@ impl Screen {
         self.max_line_length
     }
 
+    /// Whether lines longer than the screen are wrapped, i.e. the negation of
+    /// horizontal scrolling.
+    #[must_use]
+    pub const fn line_wrapping(&self) -> bool {
+        self.line_wrapping
+    }
+
     /// Replace the source text, refreshing the derived line count and
     /// discarding any formatted image state.
     pub(crate) fn set_orig_text(&mut self, text: String) {

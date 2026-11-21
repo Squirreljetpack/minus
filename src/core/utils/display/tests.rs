@@ -686,4 +686,41 @@ mod horizontal_scroll_bounds_tests {
         assert_eq!(wrap("a\u{0301}b", 1), vec!["a\u{0301}", "b"]);
         assert_eq!(wrap("ab", 0), vec!["a", "b"]);
     }
+
+    #[test]
+    fn draw_full_sends_synchronized_single_write() {
+        use super::super::draw_full;
+        use crate::PagerState;
+
+        struct WriteCounter {
+            buf: Vec<u8>,
+            writes: usize,
+        }
+
+        impl std::io::Write for WriteCounter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut pager = PagerState::new().unwrap();
+        pager.screen.orig_text = "hello\nworld".to_string();
+        pager.reformat_display();
+
+        let mut out = WriteCounter {
+            buf: Vec::new(),
+            writes: 0,
+        };
+        draw_full(&mut out, &mut pager).unwrap();
+        assert_eq!(out.writes, 1);
+        let written = String::from_utf8(out.buf).unwrap();
+        assert!(written.starts_with("\x1b[?2026h"));
+        assert!(written.ends_with("\x1b[?2026l"));
+    }
 }

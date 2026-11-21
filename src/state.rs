@@ -566,7 +566,7 @@ impl PagerState {
         let Some(HelpText {
             screen: help_text,
             prompt,
-        }) = self.input_classifier.help_text()
+        }) = self.input_classifier.help_text_for_state(self)
         else {
             return;
         };

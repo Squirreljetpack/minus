@@ -3,7 +3,7 @@
 use crossterm::{
     cursor::{MoveTo, Show},
     execute, queue,
-    terminal::{Clear, ClearType},
+    terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
 };
 
 use std::{
@@ -170,21 +170,31 @@ pub fn draw_full_with_prompt(
     ps: &mut PagerState,
     prompt: Option<(&str, u16)>,
 ) -> Result<(), MinusError> {
-    super::term::move_cursor(out, 0, 0, false)?;
-    queue!(out, Clear(ClearType::All))?;
-
-    write_from_pagerstate(out, ps)?;
-
+    // Render (and crop/re-encode any visible images) before writing to `out`
+    // so the terminal never sees a cleared screen while encoding runs.
+    let body = render_pagerstate_body(ps);
     let pager_rows: u16 = ps.rows.try_into().map_err(|_| MinusError::Conversion)?;
 
+    let mut frame = Vec::with_capacity(body.len() + 128);
+    queue!(
+        frame,
+        BeginSynchronizedUpdate,
+        MoveTo(0, 0),
+        Clear(ClearType::All)
+    )?;
+    frame.extend_from_slice(body.as_bytes());
+
     if let Some((text, cursor_column)) = prompt {
-        write_prompt(out, text, pager_rows)?;
-        super::term::move_cursor(out, cursor_column, pager_rows, false)?;
-        queue!(out, Show)?;
+        queue!(frame, MoveTo(0, pager_rows))?;
+        write!(frame, "\r{text}")?;
+        queue!(frame, MoveTo(cursor_column, pager_rows), Show)?;
     } else if ps.show_prompt {
-        write_prompt(out, &ps.displayed_prompt, pager_rows)?;
+        queue!(frame, MoveTo(0, pager_rows))?;
+        write!(frame, "\r{}", ps.displayed_prompt)?;
     }
 
+    queue!(frame, EndSynchronizedUpdate)?;
+    out.write_all(&frame)?;
     out.flush().map_err(MinusError::Draw)
 }
 
@@ -296,7 +306,7 @@ pub fn write_text_checked<L: Display + AsRef<str>>(
     )
 }
 
-pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
+fn render_pagerstate_body(ps: &mut PagerState) -> String {
     let line_count = ps.screen.formatted_lines_count();
 
     // Reduce one row for prompt/messages
@@ -311,7 +321,13 @@ pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Resul
     }
 
     let display_lines = ps.render_rows_for_display(ps.upper_mark, lower_mark);
-    write_raw_lines(out, &display_lines, Some("\r"))
+    format_raw_lines(&display_lines, Some("\r"))
+}
+
+pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
+    let buf = render_pagerstate_body(ps);
+    out.write_all(buf.as_bytes())?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -698,17 +714,22 @@ pub fn get_horizontal_scroll_bounds(
 /// The whole pass is written at once: a redraw otherwise costs one syscall per
 /// row on sinks without their own buffering, such as `/dev/tty` or a
 /// line-buffered stdout.
-pub fn write_raw_lines<L: Display>(
-    out: &mut impl Write,
-    lines: &[L],
-    initial: Option<&str>,
-) -> Result<(), MinusError> {
+fn format_raw_lines<L: Display>(lines: &[L], initial: Option<&str>) -> String {
     let mut buf = String::new();
     for line in lines {
         buf.push_str(initial.unwrap_or(""));
         let _ = write!(buf, "{line}");
         buf.push('\n');
     }
+    buf
+}
+
+pub fn write_raw_lines<L: Display>(
+    out: &mut impl Write,
+    lines: &[L],
+    initial: Option<&str>,
+) -> Result<(), MinusError> {
+    let buf = format_raw_lines(lines, initial);
     out.write_all(buf.as_bytes())?;
     Ok(())
 }

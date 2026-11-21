@@ -1,6 +1,10 @@
 #[cfg(feature = "search")]
 use crate::SearchMode;
-use crate::{input::InputEvent, state::Selection, LineNumbers, PagerState};
+use crate::{
+    LineNumbers, PagerState,
+    input::{InputClassifier, InputEvent},
+    state::Selection,
+};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind,
 };
@@ -538,7 +542,7 @@ fn test_search_bindings() {
 
 #[test]
 fn test_help_key() {
-    use crate::input::{HashedEventRegister, InputClassifier};
+    use crate::input::HashedEventRegister;
 
     let pager = PagerState::new().unwrap();
 
@@ -729,7 +733,7 @@ fn test_copy_bindings() {
 
 #[test]
 fn checked_key_bindings_accept_new_keys_and_remaps() {
-    use crate::input::{HashedEventRegister, InputClassifier};
+    use crate::input::HashedEventRegister;
 
     let mut reg = HashedEventRegister::default();
     // The old assertion required the key to already exist; a fresh key must
@@ -889,7 +893,7 @@ fn image_keys_toggle_focus_and_gate_on_it() {
 
 #[test]
 fn horizontal_mouse_scroll_is_opt_in() {
-    use crate::input::{HashedEventRegister, InputClassifier};
+    use crate::input::HashedEventRegister;
     use crossterm::event::{MouseEvent, MouseEventKind};
 
     let mut pager = PagerState::new().unwrap();
@@ -926,5 +930,104 @@ fn horizontal_mouse_scroll_is_opt_in() {
     assert_eq!(
         Some(InputEvent::UpdateLeftMark(15)),
         reg.classify_input(scroll_right, &pager)
+    );
+}
+
+#[cfg(feature = "image")]
+#[test]
+fn help_screen_hides_inactive_mode_bindings_and_keeps_custom_ones() {
+    use crate::input::HashedEventRegister;
+
+    let mut reg = HashedEventRegister::default();
+    reg.add_help_key(&[]);
+    reg.add_copy_key(&[], |_| {});
+    reg.add_image_keys();
+    reg.add_described_key_events(&["z"], "custom action", |_, _| InputEvent::Ignore);
+
+    let mut pager = PagerState::new().unwrap();
+    let default_help = reg.help_text_for_state(&pager);
+    assert_eq!(default_help.screen, reg.help_text().screen);
+    for expected in [
+        "focus image",
+        "clear selection",
+        "copy selection",
+        "toggle line numbers",
+        "toggle follow",
+        "toggle line wrap",
+        "scroll up",
+        "scroll left",
+        "custom action",
+        "quit",
+        "help",
+    ] {
+        assert!(
+            default_help.screen.contains(expected),
+            "expected {expected:?} in default help:\n{}",
+            default_help.screen
+        );
+    }
+    #[cfg(feature = "search")]
+    assert!(default_help.screen.contains("search forward"));
+    for hidden in [
+        "zoom in image",
+        "zoom out image",
+        "reset all image sizes",
+        "rotate image clockwise",
+        "rotate image counter-clockwise",
+        "exit image focus",
+    ] {
+        assert!(
+            !default_help.screen.contains(hidden),
+            "did not expect {hidden:?} in default help:\n{}",
+            default_help.screen
+        );
+    }
+
+    pager.focused_image = Some(1);
+    pager.input_classifier = Box::new(reg);
+    pager.show_help();
+    let image_help = &pager.screen.orig_text;
+    for expected in [
+        "Esc, i",
+        "exit image focus",
+        "zoom in image",
+        "zoom out image",
+        "reset all image sizes",
+        "rotate image clockwise",
+        "rotate image counter-clockwise",
+        "toggle line wrap",
+        "scroll up",
+        "scroll left",
+        "custom action",
+        "quit",
+        "help",
+    ] {
+        assert!(
+            image_help.contains(expected),
+            "expected {expected:?} in image help:\n{image_help}"
+        );
+    }
+    for hidden in [
+        "focus image",
+        "clear selection",
+        "copy selection",
+        "toggle line numbers",
+        "toggle follow",
+        "search forward",
+        "search backward",
+        "toggle smart case",
+        "next match",
+        "previous match",
+    ] {
+        assert!(
+            !image_help.contains(hidden),
+            "did not expect {hidden:?} in image help:\n{image_help}"
+        );
+    }
+
+    // State-aware classifier method matches directly.
+    assert_eq!(
+        pager.input_classifier.help_text_for_state(&pager).unwrap().screen,
+        *image_help
     );
 }
