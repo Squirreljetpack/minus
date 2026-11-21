@@ -464,6 +464,12 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
         #[cfg(feature = "image")]
+        Command::SetImagePrompt(text) => {
+            p.image_prompt = Some(text);
+            p.format_prompt();
+            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+        }
+        #[cfg(feature = "image")]
         Command::UserInput(InputEvent::FocusTopImage) => {
             if let Some(id) = p.topmost_visible_image_id() {
                 p.focused_image = Some(id);
@@ -2229,6 +2235,7 @@ mod tests {
         ps.cols = 80;
         let mut command_queue = CommandQueue::new_zero();
         let is_exited = Arc::new(AtomicBool::new(false));
+        let image_prompt = format!("(image) {}", ps.prompt);
 
         let doc = "![b](b.png)\nafter\n";
         let start = doc.find("![b]").unwrap();
@@ -2256,7 +2263,7 @@ mod tests {
         // No image exists yet, so the request waits for the first one.
         assert_eq!(ps.focused_image, None);
         assert!(ps.image_focus_pending);
-        assert!(!ps.displayed_prompt.contains("IMAGE:"));
+        assert!(!ps.displayed_prompt.contains(&image_prompt));
 
         handle_event(
             Command::ReplaceWithImage(range(), sample_opaque_image(40, 40)),
@@ -2267,7 +2274,7 @@ mod tests {
         let id = ps.screen.image_replacements[0].id;
         assert_eq!(ps.focused_image, Some(id));
         assert!(!ps.image_focus_pending);
-        assert!(ps.displayed_prompt.contains("IMAGE: +/- zoom"));
+        assert!(ps.displayed_prompt.contains(&image_prompt));
 
         // Replacing the focused image registers a new one, so the focus goes.
         handle_event(
@@ -2277,7 +2284,7 @@ mod tests {
             &is_exited,
         );
         assert_eq!(ps.focused_image, None);
-        assert!(!ps.displayed_prompt.contains("IMAGE:"));
+        assert!(!ps.displayed_prompt.contains(&image_prompt));
 
         // Once the image is on screen the focus is immediate, and releasing it
         // restores the normal prompt.
@@ -2288,7 +2295,7 @@ mod tests {
             &is_exited,
         );
         assert_eq!(ps.focused_image, Some(ps.screen.image_replacements[0].id));
-        assert!(ps.displayed_prompt.contains("IMAGE:"));
+        assert!(ps.displayed_prompt.contains(&image_prompt));
 
         handle_event(
             Command::SetImageFocus(false),
@@ -2298,7 +2305,41 @@ mod tests {
         );
         assert_eq!(ps.focused_image, None);
         assert!(!ps.image_focus_pending);
-        assert!(!ps.displayed_prompt.contains("IMAGE:"));
+        assert!(!ps.displayed_prompt.contains(&image_prompt));
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn set_image_prompt_overrides_the_prefixed_default() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 20;
+        ps.cols = 80;
+        let mut command_queue = CommandQueue::new_zero();
+        let is_exited = Arc::new(AtomicBool::new(false));
+
+        let doc = "![b](b.png)\nafter\n";
+        let start = doc.find("![b]").unwrap();
+        let range = start..start + "![b](b.png)".len();
+        for command in [
+            Command::SetImageProtocol(crate::image::ImageProtocol::Halfblocks),
+            Command::SetData(doc.to_string()),
+            Command::ReplaceWithImage(range, sample_opaque_image(40, 40)),
+            Command::SetImageFocus(true),
+        ] {
+            handle_event(command, &mut ps, &mut command_queue, &is_exited);
+        }
+        assert!(ps
+            .displayed_prompt
+            .contains(&format!("(image) {}", ps.prompt)));
+
+        handle_event(
+            Command::SetImagePrompt("zoom: + / -".to_string()),
+            &mut ps,
+            &mut command_queue,
+            &is_exited,
+        );
+        assert!(ps.displayed_prompt.contains("zoom: + / -"));
+        assert!(!ps.displayed_prompt.contains("(image) "));
     }
 
     #[cfg(feature = "image")]

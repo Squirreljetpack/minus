@@ -80,6 +80,8 @@ pub enum Command {
     SetImageProtocol(crate::image::ImageProtocol),
     #[cfg(feature = "image")]
     SetImageFocus(bool),
+    #[cfg(feature = "image")]
+    SetImagePrompt(String),
 
     Io(IoCommand),
 }
@@ -126,6 +128,8 @@ impl PartialEq for Command {
             (Self::SetImageProtocol(p1), Self::SetImageProtocol(p2)) => p1 == p2,
             #[cfg(feature = "image")]
             (Self::SetImageFocus(f1), Self::SetImageFocus(f2)) => f1 == f2,
+            #[cfg(feature = "image")]
+            (Self::SetImagePrompt(p1), Self::SetImagePrompt(p2)) => p1 == p2,
             (Self::GoToLine(l1), Self::GoToLine(l2)) => l1 == l2,
             (Self::GoToLineWhenReady(l1), Self::GoToLineWhenReady(l2)) => l1 == l2,
             (Self::EndOfData, Self::EndOfData) => true,
@@ -180,6 +184,8 @@ impl Debug for Command {
             Self::SetImageProtocol(p) => write!(f, "SetImageProtocol({p:?})"),
             #[cfg(feature = "image")]
             Self::SetImageFocus(focus) => write!(f, "SetImageFocus({focus:?})"),
+            #[cfg(feature = "image")]
+            Self::SetImagePrompt(text) => write!(f, "SetImagePrompt({text:?})"),
             Self::Io(c) => write!(f, "Io({c:?})"),
         }
     }

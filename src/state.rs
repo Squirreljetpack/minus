@@ -229,6 +229,11 @@ pub struct PagerState {
     /// The next reformat that produces a visible image focuses its topmost one.
     #[cfg(feature = "image")]
     pub(crate) image_focus_pending: bool,
+    /// Client-configured prompt shown while an image is focused.
+    ///
+    /// When unset, the normal prompt is shown with `"(image) "` prepended.
+    #[cfg(feature = "image")]
+    pub(crate) image_prompt: Option<String>,
     /// The output sink configured for the pager.
     pub output_sink: Arc<Mutex<Box<dyn OutputSink>>>,
 }
@@ -243,10 +248,6 @@ pub(crate) fn default_hint_style() -> ContentStyle {
         ..ContentStyle::default()
     }
 }
-
-/// Prompt shown in place of the normal prompt while an image is focused.
-#[cfg(feature = "image")]
-pub(crate) const IMAGE_FOCUS_HINT: &str = "IMAGE: +/- zoom, r/R rotate, = reset all, Esc/i exit";
 
 /// Render a style into the SGR prefix that [`SetStyle`] writes for it (the
 /// terminating reset is applied by `format_prompt` itself).
@@ -326,6 +327,8 @@ impl PagerState {
             focused_image: None,
             #[cfg(feature = "image")]
             image_focus_pending: false,
+            #[cfg(feature = "image")]
+            image_prompt: None,
             output_sink,
         };
 
@@ -465,11 +468,14 @@ impl PagerState {
             None
         };
 
-        // A focused image swaps in the image keys hint, unless the help
-        // screen (which has its own prompt) is open
+        // A focused image swaps in the image prompt, unless the help screen
+        // (which has its own prompt) is open. By default it is the normal
+        // prompt tagged with "(image) ".
         #[cfg(feature = "image")]
-        let image_hint =
-            (self.help_state.is_none() && self.focused_image.is_some()).then_some(IMAGE_FOCUS_HINT);
+        let default_image_prompt = format!("(image) {}", self.prompt);
+        #[cfg(feature = "image")]
+        let image_hint = (self.help_state.is_none() && self.focused_image.is_some())
+            .then(|| self.image_prompt.as_deref().unwrap_or(&default_image_prompt));
         #[cfg(not(feature = "image"))]
         let image_hint: Option<&str> = None;
 

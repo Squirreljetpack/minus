@@ -701,6 +701,38 @@ impl Pager {
         self.tx.send(Command::SetImageFocus(focus))?;
         Ok(())
     }
+
+    /// Set the prompt shown while an image is focused.
+    ///
+    /// By default the image prompt is the text set with
+    /// [`Pager::set_prompt`](Self::set_prompt) with `"(image) "` prepended.
+    /// Override it when the image keys need their own help text.
+    ///
+    /// # Panics
+    /// This function panics if the given text contains newline characters.
+    ///
+    /// # Errors
+    /// Returns [`MinusError::Communication`](crate::MinusError::Communication)
+    /// if the pager receiver has disconnected.
+    ///
+    /// # Example
+    /// ```
+    /// use minus::Pager;
+    ///
+    /// let pager = Pager::new();
+    /// pager.set_image_prompt("(image) +/- to zoom").expect("Failed to send data to the pager");
+    /// ```
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn set_image_prompt(&self, text: impl Into<String>) -> crate::Result {
+        let text: String = text.into();
+        assert!(
+            !text.contains('\n'),
+            "Image prompt cannot contain newlines"
+        );
+        self.tx.send(Command::SetImagePrompt(text))?;
+        Ok(())
+    }
 }
 
 impl Default for Pager {
