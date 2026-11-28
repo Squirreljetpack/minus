@@ -1,6 +1,14 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
+## v5.7.205 [2026-11-28]
+### Added
+* `Screen::line_wrapping()` reports whether long lines wrap, so a binding can toggle wrapping without tracking the flag itself
+* `Pager::set_image_prompt` sets the prompt shown while an image is focused; it defaults to `set_prompt`'s text with `(image) ` prepended
+
+### Changed
+* A draw is rendered into a frame buffer and written in a single synchronized update, so the screen no longer clears while images encode and frames do not tear while panning
+
 ## v5.7.204 [2026-11-19]
 ### Added
 * Optional `image` feature for inline terminal images: `Pager::replace_with_image` swaps a UTF-8 byte range of the document for an `Image`, fitted to the viewport, sliced while scrolling and re-encoded when the terminal resizes
