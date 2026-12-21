@@ -69,6 +69,16 @@ use super::{CommandQueue, RUNMODE, utils::display::draw_for_change};
 /// fail.
 ///
 /// [`event reader`]: event_reader
+/// Resets [`RUNMODE`] to [`RunMode::Uninitialized`] on any exit path
+/// (normal return, `?` early error such as [`term::setup`] failure, or panic).
+struct RunModeGuard;
+
+impl Drop for RunModeGuard {
+    fn drop(&mut self) {
+        *RUNMODE.lock() = RunMode::Uninitialized;
+    }
+}
+
 #[allow(clippy::module_name_repetitions)]
 #[allow(clippy::too_many_lines)]
 pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusError> {
@@ -85,6 +95,7 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
     #[allow(unused_mut)]
     let mut ps = crate::state::PagerState::generate_initial_state(&pager.rx)?;
     *super::RUNMODE.lock() = rm;
+    let _run_mode_guard = RunModeGuard;
 
     let output_sink = ps.output_sink.clone();
 
