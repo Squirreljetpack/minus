@@ -158,24 +158,29 @@ impl OutputSink for TtySink {
     }
 }
 
-/// Returns `true` if an interactive terminal sink is available via `stdout`,
-/// `stderr`, or the controlling terminal ([`TtySink`]).
+/// Returns `true` if an interactive terminal sink is available.
+///
+/// When `allow_stdout` is `false`, `stdout` is skipped so it remains reserved
+/// for structured or picker output.
 #[must_use]
-pub fn tty_available() -> bool {
-    io::stdout().is_terminal() || io::stderr().is_terminal() || TtySink::open().is_ok()
+pub fn tty_available(allow_stdout: bool) -> bool {
+    (allow_stdout && io::stdout().is_terminal())
+        || io::stderr().is_terminal()
+        || TtySink::open().is_ok()
 }
 
-/// Point `pager` at an interactive terminal sink when `stdout` is redirected.
+/// Point `pager` at an interactive terminal sink.
 ///
 /// Selection order:
-/// 1. `stdout` when it is already a terminal (keeps minus's default sink).
+/// 1. `stdout` when `allow_stdout` is `true` and it is a terminal (keeps
+///    minus's default sink).
 /// 2. `stderr` when it is a terminal.
 /// 3. The controlling terminal via [`TtySink::open`].
 ///
 /// Returns `false` when no interactive sink could be configured.
 #[must_use]
-pub fn configure_tty_sink(pager: &Pager) -> bool {
-    if io::stdout().is_terminal() {
+pub fn configure_tty_sink(pager: &Pager, allow_stdout: bool) -> bool {
+    if allow_stdout && io::stdout().is_terminal() {
         return true;
     }
     if io::stderr().is_terminal() && pager.set_output_sink(io::stderr()).is_ok() {
