@@ -229,7 +229,7 @@ pub use image::{DynamicImage, Image, ImageAlign, ImageProtocol, ImageRotation, I
 
 pub use error::MinusError;
 pub use pager::Pager;
-pub use sink::OutputSink;
+pub use sink::{OutputSink, TtySink};
 pub use state::PagerState;
 
 /// A convenient type for `Vec<Box<dyn FnMut() + Send + Sync + 'static>>`

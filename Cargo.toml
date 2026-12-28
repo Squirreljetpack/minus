@@ -29,6 +29,9 @@ parking_lot = "0.12.1"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 icy_sixel = { version = "0.5", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [features]
 search = [ "regex" ]
 static_output = []
