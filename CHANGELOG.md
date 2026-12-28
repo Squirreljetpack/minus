@@ -1,6 +1,14 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
+## v5.7.206 [2026-12-28]
+### Added
+* `TtySink` opens the controlling terminal (`/dev/tty` or `CONOUT$` on Windows), using `WriteConsoleW` for Unicode output on Windows
+* `tty_available` and `configure_tty_sink` select an interactive terminal sink, with an `allow_stdout` flag to keep stdout free for structured or picker output
+
+### Fixed
+* Reset `RUNMODE` through a drop guard when `init_core` returns an error or unwinds
+
 ## v5.7.205 [2026-11-28]
 ### Added
 * `Screen::line_wrapping()` reports whether long lines wrap, so a binding can toggle wrapping without tracking the flag itself
